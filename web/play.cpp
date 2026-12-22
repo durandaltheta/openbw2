@@ -131,7 +131,7 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
             auto now = hce::chrono::now();
 
             // copy the previous sim game state to the ui for rendering
-            state_copier(sim.st(), ui.player.st());
+            state_copier(sim.st(), ui.player.st())();
 
             // swap the outgoing data
             outgoing = std::move(ui.outgoing);
