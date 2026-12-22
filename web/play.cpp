@@ -156,13 +156,13 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
                 }
             };
 
-            // render + camera/selection input
-            auto ui_awt = bw::hce::get().scheduler(bw::hce::domain::ui).schedule( 
-            [](play_ui& ui) -> hce::co<void> { ui.update(); co_return; }(ui));
-
             // calculate the next game state on the simulation domain thread 
             auto sim_awt = bw::hce::get().scheduler(bw::hce::domain::sim).schedule( 
             [](decltype(sim)& s) -> hce::co<void> { s(); co_return; }(sim));
+
+            // render + camera/selection input
+            auto ui_awt = bw::hce::get().scheduler(bw::hce::domain::ui).schedule( 
+            [](play_ui& ui) -> hce::co<void> { ui.update(); co_return; }(ui));
 
             // join with both operations
             co_await = std::move(sim_awt);
