@@ -165,8 +165,8 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
             [](decltype(sim)& s) -> hce::co<void> { s(); co_return; }(sim));
 
             // join with both operations
-            co_await = std::move(ui_awt);
             co_await = std::move(sim_awt);
+            co_await = std::move(ui_awt);
 
             auto target = now + hce::chrono::milliseconds(4);
             now = hce::chrono::now();
