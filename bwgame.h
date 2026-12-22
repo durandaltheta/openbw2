@@ -22399,9 +22399,9 @@ public:
 		game_load_functions game_load_funcs(st());
 		game_load_funcs.load_map_file(std::move(filename), {}, initial_processing);
 	}
-	void next_frame() {
-		if (!opt_funcs) error("game_player: not initialized");
-		funcs().next_frame();
+    void next_frame() {
+        if (!opt_funcs) error("game_player: not initialized");
+        funcs().next_frame();
 	}
 	void set_st(state& st) {
 		opt_funcs.emplace(st);

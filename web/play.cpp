@@ -27,6 +27,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "hce/core.hpp"
+#include "hce/chrono.hpp"
+#include "hce/timer.hpp"
+
+#include "bwhce.h"
+
 using namespace bwgame;
 
 // --- logging sinks required by ui/common.h -------------------------------
@@ -75,14 +81,17 @@ int run_headless(const char* data_dir, const char* map_file, int my_player,
 }
 
 int run_windowed(const char* data_dir, const char* map_file, int my_player, race_t my_race) {
+    auto hce = bw::hce::initialize();
 	const size_t screen_width = 1280;
 	const size_t screen_height = 800;
 	auto clock = std::chrono::high_resolution_clock();
 	auto load_start = clock.now();
 
 	auto load_data_file = data_loading::data_files_directory(data_dir);
-	game_player player(load_data_file);
-	play_ui ui(std::move(player), my_player, my_race);
+	game_player sim(load_data_file);
+	game_player view(load_data_file);
+	player_cpy.state_functions = player.state_functions;
+	play_ui ui(std::move(view), my_player, my_race);
 	ui.exit_on_close = false;                 // we own the shutdown path
 	ui.load_data_file = [&](a_vector<uint8_t>& data, a_string filename) {
 		load_data_file(data, std::move(filename));
@@ -102,29 +111,72 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
 		(int)std::chrono::duration_cast<std::chrono::milliseconds>(clock.now() - load_start).count(),
 		ui.game_st.scenario_name, (int)ui.game_st.map_width, (int)ui.game_st.map_height, my_player);
 
-	// Advance the simulation in real time at "fastest" (~42ms per logical
-	// frame). state_functions::next_frame() is the core sim step — NOT
-	// replay_functions::next_frame, which would replay an (empty) action buffer.
-	const auto frame_time = std::chrono::milliseconds(42);
-	auto last_frame = clock.now();
-	while (!ui.window_closed) {
-		auto now = clock.now();
-		int steps = 0;
-		while (now - last_frame >= frame_time && steps < 8) {
-			last_frame += frame_time;
-			++steps;
-			// Input is serialised to command bytes (see bw_cmd), not applied directly, so
-			// drain and apply it before stepping — the native equivalent of the browser
-			// host's lockstep pump. Without this, orders would silently do nothing.
-			if (!ui.outgoing.empty()) {
-				ui.apply_commands(my_player, ui.outgoing.data(), ui.outgoing.size());
-				ui.outgoing.clear();
-			}
-			ui.state_functions::next_frame();
-		}
-		ui.update();                          // render + camera/selection input
-		std::this_thread::sleep_for(std::chrono::milliseconds(4));
-	}
+    // block this thread on the scheduled coroutines
+    (void)bw::hce::get().scheduler(bw::hce::domain::def).schedule(
+    [](play_ui& ui, game_player& sim) -> hce::co<void> {
+        // Advance the simulation in real time at "fastest" (~42ms per logical
+        // frame). state_functions::next_frame() is the core sim step — NOT
+        // replay_functions::next_frame, which would replay an (empty) action buffer.
+        const auto frame_time = hce::chrono::milliseconds(42);
+        auto last_frame = hce::chrono::now();
+
+        // action draining functions
+        action_state sim_action_st;
+        action_functions sim_af(sim.st(), sim_action_st);
+
+        // outgoing action data
+        a_vector<uint8_t> outgoing;
+
+        while (!ui.window_closed) {
+            auto now = hce::chrono::now();
+
+            // copy the previous sim game state to the ui for rendering
+            state_copier(sim.st(), ui.player.st());
+
+            // swap the outgoing data
+            outgoing = std::move(ui.outgoing);
+
+            // algorithm which will be called on the sim domain scheduler
+            auto sim = [&]{
+                int steps = 0;
+
+                while (now - last_frame >= frame_time && steps < 8) {
+                    last_frame += frame_time;
+                    ++steps;
+                    // Input is serialised to command bytes (see bw_cmd), not applied directly, so
+                    // drain and apply it before stepping — the native equivalent of the browser
+                    // host's lockstep pump. Without this, orders would silently do nothing.
+                    if (!outgoing.empty()) {
+                        apply_bw_commands(sim_af, my_player, outgoing.data(), outgoing.size());
+                        outgoing.clear();
+                    }
+
+                    // proceed in the simulation
+                    sim.next_frame();
+                }
+            };
+
+            // render + camera/selection input
+            auto ui_awt = bw::hce::get().scheduler(bw::hce::domain::ui).schedule( 
+            [](play_ui& ui) -> hce::co<void> { ui.update(); co_return; }(ui));
+
+            // calculate the next game state on the simulation domain thread 
+            auto sim_awt = bw::hce::get().scheduler(bw::hce::domain::sim).schedule( 
+            [](decltype(sim)& s) -> hce::co<void> { s(); co_return; }(sim));
+
+            // join with both operations
+            co_await = std::move(ui_awt);
+            co_await = std::move(sim_awt);
+
+            auto target = now + hce::chrono::milliseconds(4);
+            now = hce::chrono::now();
+
+            if(now < target) {
+                // sleep only as long as necessary
+                co_await hce::sleep(target - now);
+            }
+        }
+    }(ui, sim));
 	return 0;
 }
 
