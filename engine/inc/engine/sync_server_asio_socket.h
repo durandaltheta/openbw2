@@ -2,6 +2,7 @@
 #define BWGAME_SYNC_SERVER_ASIO_SOCKET_H
 
 #include "util.h"
+#include "data_loading.h"
 
 #define ASIO_STANDALONE
 #include "deps/asio/asio.hpp"
