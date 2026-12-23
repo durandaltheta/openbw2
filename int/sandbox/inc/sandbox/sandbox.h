@@ -2581,11 +2581,21 @@ struct play_ui : ui_functions {
 		edge_dir = dir[dy > 0 ? 2 : dy < 0 ? 0 : 1][dx > 0 ? 2 : dx < 0 ? 0 : 1];
 	}
 
-	void update() {
-		ui_functions::update();   // processes input first, so edge_scroll sees the fresh cursor
+	// The interactive loop drives update_co() directly. Edge scroll, event
+	// polling and the command card must run after input has been processed
+	// (so mouse_x/mouse_y are current) and before the next frame's clamp.
+	hce::co<void> update_co() override {
+		co_await hce::schedule(ui_functions::update_co());
 		edge_scroll();
 		poll_events();
 		refresh_card();
+		co_return;
+	}
+
+	void update() {
+		// Non-coroutine callers (wasm, screenshot, bots) schedule the
+		// coroutine; the override above does the post-input work.
+		ui_functions::update();
 	}
 
 	bool handle_game_input(const native_window::event_t& e) override {

@@ -1968,7 +1968,7 @@ struct ui_functions: ui_util_functions {
         hce::schedule(update_co());
     }
 
-    hce::co<void> update_co() {
+    virtual hce::co<void> update_co() {
 		auto now = clock.now();
 
 		if (now - last_fps >= std::chrono::seconds(1)) {
