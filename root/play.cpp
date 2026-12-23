@@ -19,7 +19,6 @@
 
 #include "sandbox.h"
 #include "replay.h"
-#include "run.h"
 
 #include <chrono>
 #include <thread>
@@ -70,7 +69,6 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
 	auto load_data_file = data_loading::data_files_directory(data_dir);
 	game_player sim(load_data_file);
 	game_player view(load_data_file);
-	player_cpy.state_functions = player.state_functions;
 	play_ui ui(std::move(view), my_player, my_race);
 	ui.exit_on_close = false;                 // we own the shutdown path
 	ui.load_data_file = [&](a_vector<uint8_t>& data, a_string filename) {
@@ -91,7 +89,7 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
 		(int)std::chrono::duration_cast<std::chrono::milliseconds>(clock.now() - load_start).count(),
 		ui.game_st.scenario_name, (int)ui.game_st.map_width, (int)ui.game_st.map_height, my_player);
 
-    bwgame::run(ui, sim);
+    bwgame::run(ui, my_player, sim);
 	return 0;
 }
 

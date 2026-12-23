@@ -20,11 +20,11 @@ void fatal_error_str(a_string str) {
 
 }
 
-hce::co<void> loop(play_ui& ui, game_player& sim) {
+hce::co<void> loop(play_ui& ui, int my_player, game_player& sim) {
     // Advance the simulation in real time at "fastest" (~42ms per logical
     // frame). state_functions::next_frame() is the core sim step — NOT
     // replay_functions::next_frame, which would replay an (empty) action buffer.
-    const auto frame_time = hce::chrono::milliseconds(42);
+    const auto frame_time = std::chrono::milliseconds(42);
     auto last_frame = hce::chrono::now();
 
     // ui render job 
@@ -81,10 +81,12 @@ hce::co<void> loop(play_ui& ui, game_player& sim) {
         state_copier(sim.st(), ui.player.st())();
 
         // launch the render + camera/selection input job
-        ui_awt = bw::hce::get().scheduler(bw::hce::domain::ui).schedule( 
-            [](play_ui& ui) -> hce::co<void> { ui.update(); co_return; }(ui));
+        ui_awt = hce::schedule([](play_ui& ui) -> hce::co<void> { 
+            ui.update(); 
+            co_return; 
+        }(ui));
 
-        auto target = now + hce::chrono::milliseconds(4);
+        auto target = now + std::chrono::milliseconds(4);
         now = hce::chrono::now();
 
         // sleep only as long as necessary
@@ -96,7 +98,7 @@ hce::co<void> loop(play_ui& ui, game_player& sim) {
     co_return;
 }
 
-void run(play_ui& ui, game_player& sim) {
+void run(play_ui& ui, int my_player, game_player& sim) {
     // hold onto the hce lifecycle memory
     std::unique_ptr<hce::lifecycle> lf;
 
@@ -135,7 +137,7 @@ void run(play_ui& ui, game_player& sim) {
 
         // blocking 
         {
-            cfg.reusable_block_worker_cache_size = 1;
+            cfg.blk.reusable_block_worker_cache_size = 1;
         }
 
         // network 
@@ -152,7 +154,7 @@ void run(play_ui& ui, game_player& sim) {
 
     // Block this thread on the scheduled coroutine by allowing the returned 
     // awaitable to go out of scope.
-    hce::schedule(loop(ui, sim));
+    hce::schedule(loop(ui, my_player, sim));
 }
 
 } // bwgame

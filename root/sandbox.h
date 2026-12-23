@@ -9,7 +9,7 @@
 #include "ui.h"
 #include "bwgame.h"
 #include "replay_saver.h"
-#include "hce/core.h"
+#include "hce/core.hpp"
 
 #include <cstring>
 
@@ -2664,9 +2664,9 @@ struct play_ui : ui_functions {
 };
 
 // the core process loop
-hce::co<void> loop(play_ui& ui, game_player& sim);
+hce::co<void> loop(play_ui& ui, int my_player, game_player& sim);
 
 // the blocking call to run the game
-void run(play_ui& ui, game_player& sim);
+void run(play_ui& ui, int my_player, game_player& sim);
 
 } // bwgame

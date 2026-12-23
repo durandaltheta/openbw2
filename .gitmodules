@@ -1,6 +1,12 @@
 [submodule "hermesconcurrencyengine"]
-	path = hermesconcurrencyengine
+	path = thirdparty/hermesconcurrencyengine
 	url = git@github.com:durandaltheta/hermesconcurrencyengine.git
 [submodule "SDL"]
-	path = SDL
+	path = thirdparty/SDL
 	url = git@github.com:libsdl-org/SDL.git
+[submodule "SDL_image"]
+	path = thirdparty/SDL_image
+	url = git@github.com:libsdl-org/SDL_image.git
+[submodule "SDL_mixer"]
+	path = thirdparty/SDL_mixer
+	url = git@github.com:libsdl-org/SDL_mixer.git
