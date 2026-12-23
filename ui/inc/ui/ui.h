@@ -8,6 +8,7 @@
 #include "native_sound.h"
 
 #include "hce/core.hpp"
+#include "hce/threadpool.hpp"
 
 namespace bwgame {
 
@@ -952,101 +953,107 @@ struct ui_functions: ui_util_functions {
 		return player_position_is_visible(fog_player, position);
 	}
 
+    // Draw a half-open range of tile rows [y0, y1).
+    // Called as a scheduled sub-job; each worker owns a disjoint set of rows.
+    hce::co<void> draw_tiles_rows(uint8_t* data, size_t data_pitch,
+                                  size_t x0, size_t x1, size_t y0, size_t y1) {
+        if (y0 >= y1 || x0 >= x1) co_return;
+
+        xy dirs[9] = {{1, 1}, {0, 1}, {-1, 1}, {1, 0}, {-1, 0}, {1, -1}, {0, -1}, {-1, -1}, {0, 0}};
+
+        for (size_t tile_y = y0; tile_y != y1; ++tile_y) {
+            size_t row_index = tile_y * game_st.map_tile_width + x0;
+            auto* megatile_index = &st.tiles_mega_tile_index[row_index];
+            auto* tile = &st.tiles[row_index];
+
+            for (size_t tile_x = x0; tile_x != x1; ++tile_x) {
+                int screen_x = tile_x * 32 - screen_pos.x;
+                int screen_y = tile_y * 32 - screen_pos.y;
+
+                size_t offset_x = 0;
+                size_t offset_y = 0;
+                if (screen_x < 0) offset_x = -screen_x;
+                if (screen_y < 0) offset_y = -screen_y;
+
+                uint8_t* dst = data + screen_y * data_pitch + screen_x;
+
+                size_t tw = 32;
+                size_t th = 32;
+                tw = std::min(tw, screen_width - screen_x);
+                th = std::min(th, screen_height - screen_y);
+
+                size_t index = *megatile_index;
+                if (tile->flags & tile_t::flag_has_creep) {
+                    index = game_st.cv5.at(1).mega_tile_index[creep_random_tile_indices[tile_x + tile_y * game_st.map_tile_width]];
+                }
+                draw_tile(tileset_img, index, dst, data_pitch, offset_x, offset_y, tw, th);
+
+                if (~tile->flags & tile_t::flag_has_creep) {
+                    size_t creep_index = 0;
+                    for (size_t i = 0; i != 9; ++i) {
+                        int add_x = dirs[i].x;
+                        int add_y = dirs[i].y;
+                        if (tile_x + add_x >= game_st.map_tile_width) continue;
+                        if (tile_y + add_y >= game_st.map_tile_height) continue;
+                        if (st.tiles[tile_x + add_x + (tile_y + add_y) * game_st.map_tile_width].flags & tile_t::flag_has_creep)
+                            creep_index |= 1 << i;
+                    }
+                    size_t creep_frame = img.creep_edge_frame_index[creep_index];
+                    if (creep_frame) {
+                        auto& frame = tileset_img.creep_grp.frames.at(creep_frame - 1);
+                        int cx = screen_x + frame.offset.x;
+                        int cy = screen_y + frame.offset.y;
+                        size_t fw = frame.size.x;
+                        size_t fh = frame.size.y;
+                        if (cx < (int)screen_width && cy < (int)screen_height &&
+                            cx + (int)fw > 0 && cy + (int)fh > 0) {
+                            size_t fox = 0, foy = 0;
+                            if (cx < 0) fox = -cx;
+                            if (cy < 0) foy = -cy;
+                            uint8_t* fdst = data + cy * data_pitch + cx;
+                            fw = std::min(fw, screen_width - cx);
+                            fh = std::min(fh, screen_height - cy);
+                            draw_frame(frame, false, fdst, data_pitch, fox, foy, fw, fh);
+                        }
+                    }
+                }
+                ++megatile_index;
+                ++tile;
+            }
+        }
+        co_return;
+    }
+
     hce::co<void> draw_tiles(uint8_t* data, size_t data_pitch) {
+        auto screen_tile = screen_tile_bounds();
+        size_t rows = screen_tile.to.y - screen_tile.from.y;
+        if (rows == 0) co_return;
 
-		auto screen_tile = screen_tile_bounds();
+        auto& workers = hce::service<hce::threadpool>::get().schedulers();
+        size_t n = workers.size();
+        if (n == 0) co_return;
 
-		size_t tile_index = screen_tile.from.y * game_st.map_tile_width + screen_tile.from.x;
-		auto* megatile_index = &st.tiles_mega_tile_index[tile_index];
-		auto* tile = &st.tiles[tile_index];
-		size_t width = screen_tile.to.x - screen_tile.from.x;
+        // Split the visible tile rows into exactly N bands (one per worker).
+        std::vector<hce::awt<void>> awts;
+        awts.reserve(n);
 
-		xy dirs[9] = {{1, 1}, {0, 1}, {-1, 1}, {1, 0}, {-1, 0}, {1, -1}, {0, -1}, {-1, -1}, {0, 0}};
+        size_t rows_per = (rows + n - 1) / n;
+        for (size_t i = 0; i < n; ++i) {
+            size_t y0 = screen_tile.from.y + i * rows_per;
+            size_t y1 = y0 + rows_per;
+            if (y0 >= screen_tile.to.y) y0 = screen_tile.to.y;
+            if (y1 > screen_tile.to.y) y1 = screen_tile.to.y;
 
-		for (size_t tile_y = screen_tile.from.y; tile_y != screen_tile.to.y; ++tile_y) {
-			for (size_t tile_x = screen_tile.from.x; tile_x != screen_tile.to.x; ++tile_x) {
+            awts.push_back(workers[i]->schedule(
+                draw_tiles_rows(data, data_pitch,
+                                screen_tile.from.x, screen_tile.to.x, y0, y1)));
+        }
 
-				int screen_x = tile_x * 32 - screen_pos.x;
-				int screen_y = tile_y * 32 - screen_pos.y;
-
-				size_t offset_x = 0;
-				size_t offset_y = 0;
-				if (screen_x < 0) {
-					offset_x = -screen_x;
-				}
-				if (screen_y < 0) {
-					offset_y = -screen_y;
-				}
-
-				uint8_t* dst = data + screen_y * data_pitch + screen_x;
-
-				size_t width = 32;
-				size_t height = 32;
-
-				width = std::min(width, screen_width - screen_x);
-				height = std::min(height, screen_height - screen_y);
-
-				size_t index = *megatile_index;
-				if (tile->flags & tile_t::flag_has_creep) {
-					index = game_st.cv5.at(1).mega_tile_index[creep_random_tile_indices[tile_x + tile_y * game_st.map_tile_width]];
-				}
-				draw_tile(tileset_img, index, dst, data_pitch, offset_x, offset_y, width, height);
-
-				if (~tile->flags & tile_t::flag_has_creep) {
-					size_t creep_index = 0;
-					for (size_t i = 0; i != 9; ++i) {
-						int add_x = dirs[i].x;
-						int add_y = dirs[i].y;
-						if (tile_x + add_x >= game_st.map_tile_width) continue;
-						if (tile_y + add_y >= game_st.map_tile_height) continue;
-						if (st.tiles[tile_x + add_x + (tile_y + add_y) * game_st.map_tile_width].flags & tile_t::flag_has_creep) creep_index |= 1 << i;
-					}
-					size_t creep_frame = img.creep_edge_frame_index[creep_index];
-
-					if (creep_frame) {
-
-						auto& frame = tileset_img.creep_grp.frames.at(creep_frame - 1);
-
-						screen_x += frame.offset.x;
-						screen_y += frame.offset.y;
-
-						size_t width = frame.size.x;
-						size_t height = frame.size.y;
-
-						if (screen_x < (int)screen_width && screen_y < (int)screen_height) {
-							if (screen_x + (int)width > 0 && screen_y + (int)height > 0) {
-
-								size_t offset_x = 0;
-								size_t offset_y = 0;
-								if (screen_x < 0) {
-									offset_x = -screen_x;
-								}
-								if (screen_y < 0) {
-									offset_y = -screen_y;
-								}
-
-								uint8_t* dst = data + screen_y * data_pitch + screen_x;
-
-								width = std::min(width, screen_width - screen_x);
-								height = std::min(height, screen_height - screen_y);
-
-								draw_frame(frame, false, dst, data_pitch, offset_x, offset_y, width, height);
-							}
-						}
-					}
-				}
-
-				++megatile_index;
-				++tile;
-			}
-			megatile_index -= width;
-			megatile_index += game_st.map_tile_width;
-			tile -= width;
-			tile += game_st.map_tile_width;
-		}
-
-		co_return;
-	}
+        for (auto& awt : awts) {
+            co_await std::move(awt);
+        }
+        co_return;
+    }
 
 	a_vector<uint8_t> temporary_warp_texture_buffer;
 
