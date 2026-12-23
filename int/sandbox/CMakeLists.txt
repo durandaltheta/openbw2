@@ -5,3 +5,4 @@ target_link_libraries(openbw-sandbox PUBLIC
     openbw-engine
     openbw-ui 
 )
+add_library(openbw::sandbox ALIAS openbw-sandbox)
