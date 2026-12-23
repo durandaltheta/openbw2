@@ -4,17 +4,24 @@
 // Backend-agnostic: melee game setup + the play_ui input/command layer.
 // Depends only on ui.h / bwgame.h, never on the SDL or wasm presentation
 // backend, so the exact same gameplay code runs in both.
-
-#ifndef OPENBW_WEB_SANDBOX_H
-#define OPENBW_WEB_SANDBOX_H
+#pragma once 
 
 #include "ui.h"
 #include "bwgame.h"
 #include "replay_saver.h"
+#include "hce/core.h"
 
 #include <cstring>
 
 namespace bwgame {
+
+// --- logging sinks required by ui/common.h ------------------------------
+namespace ui {
+
+void log_str(a_string str);
+void fatal_error_str(a_string str);
+
+}
 
 inline race_t parse_race(const char* s) {
 	if (!strcmp(s, "zerg")) return race_t::zerg;
@@ -2656,6 +2663,10 @@ struct play_ui : ui_functions {
 	}
 };
 
-}  // namespace bwgame
+// the core process loop
+hce::co<void> loop(play_ui& ui, game_player& sim);
 
-#endif
+// the blocking call to run the game
+void run(play_ui& ui, game_player& sim);
+
+} // bwgame

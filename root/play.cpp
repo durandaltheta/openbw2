@@ -19,6 +19,7 @@
 
 #include "sandbox.h"
 #include "replay.h"
+#include "run.h"
 
 #include <chrono>
 #include <thread>
@@ -27,29 +28,9 @@
 #include <cstdlib>
 #include <cstring>
 
-#include "hce/core.hpp"
-#include "hce/chrono.hpp"
-#include "hce/timer.hpp"
-
-#include "bwhce.h"
-
 using namespace bwgame;
 
-// --- logging sinks required by ui/common.h -------------------------------
-namespace bwgame {
-namespace ui {
-void log_str(a_string str) {
-	fwrite(str.data(), str.size(), 1, stdout);
-	fflush(stdout);
-}
-void fatal_error_str(a_string str) {
-	fprintf(stderr, "fatal error: %s\n", str.c_str());
-	std::terminate();
-}
-}
-}
-
-namespace {
+namespace { // anonymous
 
 // Headless verification: no window, no SDL, no rendering — just build the
 // game and step the simulation, reporting that units spawned and the sim
@@ -81,7 +62,6 @@ int run_headless(const char* data_dir, const char* map_file, int my_player,
 }
 
 int run_windowed(const char* data_dir, const char* map_file, int my_player, race_t my_race) {
-    auto hce = bw::hce::initialize();
 	const size_t screen_width = 1280;
 	const size_t screen_height = 800;
 	auto clock = std::chrono::high_resolution_clock();
@@ -111,72 +91,7 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
 		(int)std::chrono::duration_cast<std::chrono::milliseconds>(clock.now() - load_start).count(),
 		ui.game_st.scenario_name, (int)ui.game_st.map_width, (int)ui.game_st.map_height, my_player);
 
-    // block this thread on the scheduled coroutines
-    (void)bw::hce::get().scheduler(bw::hce::domain::def).schedule(
-    [](play_ui& ui, game_player& sim) -> hce::co<void> {
-        // Advance the simulation in real time at "fastest" (~42ms per logical
-        // frame). state_functions::next_frame() is the core sim step — NOT
-        // replay_functions::next_frame, which would replay an (empty) action buffer.
-        const auto frame_time = hce::chrono::milliseconds(42);
-        auto last_frame = hce::chrono::now();
-
-        // action draining functions
-        action_state sim_action_st;
-        action_functions sim_af(sim.st(), sim_action_st);
-
-        // outgoing action data
-        a_vector<uint8_t> outgoing;
-
-        while (!ui.window_closed) {
-            auto now = hce::chrono::now();
-
-            // copy the previous sim game state to the ui for rendering
-            state_copier(sim.st(), ui.player.st())();
-
-            // swap the outgoing data
-            outgoing = std::move(ui.outgoing);
-
-            // algorithm which will be called on the sim domain scheduler
-            auto sim = [&]{
-                int steps = 0;
-
-                while (now - last_frame >= frame_time && steps < 8) {
-                    last_frame += frame_time;
-                    ++steps;
-                    // Input is serialised to command bytes (see bw_cmd), not applied directly, so
-                    // drain and apply it before stepping — the native equivalent of the browser
-                    // host's lockstep pump. Without this, orders would silently do nothing.
-                    if (!outgoing.empty()) {
-                        apply_bw_commands(sim_af, my_player, outgoing.data(), outgoing.size());
-                        outgoing.clear();
-                    }
-
-                    // proceed in the simulation
-                    sim.next_frame();
-                }
-            };
-
-            // calculate the next game state on the simulation domain thread 
-            auto sim_awt = bw::hce::get().scheduler(bw::hce::domain::sim).schedule( 
-            [](decltype(sim)& s) -> hce::co<void> { s(); co_return; }(sim));
-
-            // render + camera/selection input
-            auto ui_awt = bw::hce::get().scheduler(bw::hce::domain::ui).schedule( 
-            [](play_ui& ui) -> hce::co<void> { ui.update(); co_return; }(ui));
-
-            // join with both operations
-            co_await = std::move(sim_awt);
-            co_await = std::move(ui_awt);
-
-            auto target = now + hce::chrono::milliseconds(4);
-            now = hce::chrono::now();
-
-            if(now < target) {
-                // sleep only as long as necessary
-                co_await hce::sleep(target - now);
-            }
-        }
-    }(ui, sim));
+    bwgame::run(ui, sim);
 	return 0;
 }
 
@@ -675,7 +590,7 @@ int run_selftest(const char* data_dir, const char* map_file, int my_player, race
 	return 0;
 }
 
-}  // namespace
+}  // anonymous
 
 int main(int argc, char** argv) {
 	const char* data_dir = argc > 1 ? argv[1] : "data";
@@ -683,30 +598,48 @@ int main(int argc, char** argv) {
 	race_t my_race = parse_race(argc > 3 ? argv[3] : "terran");
 	int my_player = argc > 4 ? atoi(argv[4]) : 0;
 
-	if (!map_file) {
+	if(!map_file) {
 		fprintf(stderr, "usage: %s <data_dir> <map_file> [zerg|terran|protoss] [slot]\n", argv[0]);
 		return 1;
 	}
 
-	if (getenv("OPENBW_SELFTEST")) return run_selftest(data_dir, map_file, my_player, my_race);
+	if(getenv("OPENBW_SELFTEST")) {
+	    return run_selftest(data_dir, map_file, my_player, my_race);
+    }
 
 	const char* wintest = getenv("OPENBW_WINTEST");
-	if (wintest) return run_wintest(data_dir, map_file, my_player, atoi(wintest));
-	if (const char* rt = getenv("OPENBW_REPTEST")) return run_reptest(data_dir, map_file, my_race, atoi(rt));
-	if (const char* rc = getenv("OPENBW_REPCHECK")) return run_repcheck(data_dir, rc);
+	if(wintest) { 
+	    return run_wintest(data_dir, map_file, my_player, atoi(wintest)); 
+	}
 
+	if(const char* rt = getenv("OPENBW_REPTEST")) {
+	    return run_reptest(data_dir, map_file, my_race, atoi(rt));
+    }
+
+	if(const char* rc = getenv("OPENBW_REPCHECK")) {
+	    return run_repcheck(data_dir, rc);
+    }
+    
 	const char* fogtest = getenv("OPENBW_FOGTEST");
-	if (fogtest) return run_fogtest(data_dir, map_file, atoi(fogtest));
+	if(fogtest) { 
+	    return run_fogtest(data_dir, map_file, atoi(fogtest)); 
+	}
 
 	const char* nettest = getenv("OPENBW_NETTEST");
-	if (nettest) return run_nettest(data_dir, map_file, my_player, my_race, atoi(nettest));
+	if(nettest) { 
+	    return run_nettest(data_dir, map_file, my_player, my_race, atoi(nettest)); 
+	}
 
 	const char* shot = getenv("OPENBW_SCREENSHOT");
-	if (shot) {
+	if(shot) {
 		const char* wf = getenv("OPENBW_HEADLESS");
 		return run_screenshot(data_dir, map_file, my_player, my_race, shot, wf ? atoi(wf) : 48);
 	}
+
 	const char* headless = getenv("OPENBW_HEADLESS");
-	if (headless) return run_headless(data_dir, map_file, my_player, my_race, atoi(headless));
+	if(headless) {
+	    return run_headless(data_dir, map_file, my_player, my_race, atoi(headless));
+    }
+
 	return run_windowed(data_dir, map_file, my_player, my_race);
 }
