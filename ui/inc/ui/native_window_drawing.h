@@ -1,6 +1,4 @@
-#ifndef NATIVE_WINDOW_DRAWING_H
-#define NATIVE_WINDOW_DRAWING_H
-
+#pragma once
 #include <stdint.h>
 #include <memory>
 
@@ -57,5 +55,3 @@ namespace native_window_drawing {
 	
 
 }
-
-#endif

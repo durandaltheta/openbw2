@@ -4,17 +4,24 @@
 // Backend-agnostic: melee game setup + the play_ui input/command layer.
 // Depends only on ui.h / bwgame.h, never on the SDL or wasm presentation
 // backend, so the exact same gameplay code runs in both.
+#pragma once 
 
-#ifndef OPENBW_WEB_SANDBOX_H
-#define OPENBW_WEB_SANDBOX_H
-
-#include "ui.h"
-#include "bwgame.h"
-#include "replay_saver.h"
+#include "ui/ui.h"
+#include "engine/bwgame.h"
+#include "engine/replay_saver.h"
+#include "hce/core.hpp"
 
 #include <cstring>
 
 namespace bwgame {
+
+// --- logging sinks required by ui/common.h ------------------------------
+namespace ui {
+
+void log_str(a_string str);
+void fatal_error_str(a_string str);
+
+}
 
 inline race_t parse_race(const char* s) {
 	if (!strcmp(s, "zerg")) return race_t::zerg;
@@ -2574,11 +2581,21 @@ struct play_ui : ui_functions {
 		edge_dir = dir[dy > 0 ? 2 : dy < 0 ? 0 : 1][dx > 0 ? 2 : dx < 0 ? 0 : 1];
 	}
 
-	void update() {
-		ui_functions::update();   // processes input first, so edge_scroll sees the fresh cursor
+	// The interactive loop drives update_co() directly. Edge scroll, event
+	// polling and the command card must run after input has been processed
+	// (so mouse_x/mouse_y are current) and before the next frame's clamp.
+	hce::co<void> update_co() override {
+		co_await hce::schedule(ui_functions::update_co());
 		edge_scroll();
 		poll_events();
 		refresh_card();
+		co_return;
+	}
+
+	void update() {
+		// Non-coroutine callers (wasm, screenshot, bots) schedule the
+		// coroutine; the override above does the post-input work.
+		ui_functions::update();
 	}
 
 	bool handle_game_input(const native_window::event_t& e) override {
@@ -2656,6 +2673,13 @@ struct play_ui : ui_functions {
 	}
 };
 
-}  // namespace bwgame
+// the core process loop
+hce::co<void> loop(play_ui& ui, int my_player, game_player& sim);
 
-#endif
+// initialize the hce framework
+std::unique_ptr<hce::lifecycle> hce_init();
+
+// the blocking call to run the game
+void run(play_ui& ui, int my_player, game_player& sim);
+
+} // bwgame

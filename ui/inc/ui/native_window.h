@@ -1,6 +1,4 @@
-#ifndef NATIVE_WINDOW_H
-#define NATIVE_WINDOW_H
-
+#pragma once
 #include <memory>
 
 namespace native_window {
@@ -47,6 +45,3 @@ namespace native_window {
 		explicit operator bool() const;
 	};
 }
-
-#endif
-

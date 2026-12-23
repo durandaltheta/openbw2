@@ -23,14 +23,6 @@ __attribute__((import_module("env"), import_name("js_file_size")))
 unsigned js_file_size(int index);
 }
 
-// --- logging sinks required by ui/common.h ------------------------------
-namespace bwgame {
-namespace ui {
-void log_str(a_string str) { fwrite(str.data(), str.size(), 1, stdout); fflush(stdout); }
-void fatal_error_str(a_string str) { fprintf(stderr, "openbw fatal: %s\n", str.c_str()); abort(); }
-}
-}
-
 // --- file reader bridged to JS ------------------------------------------
 // Archive index mapping (JS must provide matching bytes):
 //   0 StarDat.mpq   1 BrooDat.mpq   2 Patch_rt.mpq   3 the map (.scx/.scm)

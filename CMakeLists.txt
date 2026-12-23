@@ -1,18 +1,19 @@
-project(openbw)
+cmake_minimum_required(VERSION 3.5)
+project(openbw-hce)
 
-add_subdirectory(SDL)
-add_subdirectory(hermesconcurrencyengine)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fcoroutines")
 
-set(SOURCES
-    ${CMAKE_CURRENT_LIST_DIR}/web/play.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/web/sdl2.cpp 
-)
+# dependencies
+add_subdirectory(deps)
 
-set(INCLUDE 
-    ${CMAKE_CURRENT_LIST_DIR}
-    ${CMAKE_CURRENT_LIST_DIR}/web 
-)
+# core
+add_subdirectory(engine)
+add_subdirectory(ui)
 
-add_executable(openbw PRIVATE ${SOURCES})
-target_include_directories(openbw PUBLIC ${INCLUDE})
-target_link_libraries(openbw PUBLIC SDL::SDL2 hce)
+# integration
+add_subdirectory(int)
+
+# program root 
+add_subdirectory(root)

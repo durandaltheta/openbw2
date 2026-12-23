@@ -1,8 +1,8 @@
-#include "native_window.h"
-#include "native_window_drawing.h"
-#include "native_sound.h"
+#include "ui/native_window.h"
+#include "ui/native_window_drawing.h"
+#include "ui/native_sound.h"
 
-#include "common.h"
+#include "ui/common.h"
 #include "SDL.h"
 #ifndef OPENBW_NO_SDL_IMAGE
 #include "SDL_image.h"
