@@ -601,6 +601,9 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "usage: %s <data_dir> <map_file> [zerg|terran|protoss] [slot]\n", argv[0]);
 		return 1;
 	}
+   
+    // initialize and hold onto hce memory
+    auto lf = bwgame::hce_init();
 
 	if(getenv("OPENBW_SELFTEST")) {
 	    return run_selftest(data_dir, map_file, my_player, my_race);

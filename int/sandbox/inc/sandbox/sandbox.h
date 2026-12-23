@@ -2676,6 +2676,9 @@ struct play_ui : ui_functions {
 // the core process loop
 hce::co<void> loop(play_ui& ui, int my_player, game_player& sim);
 
+// initialize the hce framework
+std::unique_ptr<hce::lifecycle> hce_init();
+
 // the blocking call to run the game
 void run(play_ui& ui, int my_player, game_player& sim);
 

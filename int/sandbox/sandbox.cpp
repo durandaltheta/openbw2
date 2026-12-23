@@ -126,61 +126,58 @@ hce::co<void> loop(play_ui& ui, int my_player, game_player& sim) {
     co_return;
 }
 
+std::unique_ptr<hce::lifecycle> hce_init() {
+    // disable most hce log messages
+    const int loglevel = -1;
+
+    hce::lifecycle::config cfg;
+
+    // logging 
+    {
+        cfg.log.loglevel = loglevel;
+    }
+
+    // alloc 
+    {
+        // give decent max headroom
+        cfg.alloc.pool_allocator_default_block_limit = 128;
+    }
+
+    // global 
+    {
+        auto& gbl = cfg.sch.global_config;
+        gbl.loglevel = loglevel;
+        gbl.priority = 0;
+        gbl.policy = SCHED_OTHER;
+        gbl.reusable_coroutine_handle_limit = 1024; // give lots of headroom
+    }
+
+    // threadpool
+    {
+        // normalize scheduler configs
+        cfg.tp.worker_config = cfg.sch.global_config;
+        cfg.tp.count = std::thread::hardware_concurrency();
+    }
+
+    // blocking 
+    {
+        cfg.blk.reusable_block_worker_cache_size = 1;
+    }
+
+    // network 
+    {
+        // assume that network throughput is always going to be low enough 
+        // that we don't need to pay the extra context switching cost
+        cfg.net.thread_count = 1;
+    }
+
+
+    // start hce
+    return hce::initialize(cfg);
+}
+
 void run(play_ui& ui, int my_player, game_player& sim) {
     try {
-        // hold onto the hce lifecycle memory
-        std::unique_ptr<hce::lifecycle> lf;
-
-        {
-            // disable most hce log messages
-            const int loglevel = -1;
-
-            hce::lifecycle::config cfg;
-
-            // logging 
-            {
-                cfg.log.loglevel = loglevel;
-            }
-
-            // alloc 
-            {
-                // give decent max headroom
-                cfg.alloc.pool_allocator_default_block_limit = 128;
-            }
-
-            // global 
-            {
-                auto& gbl = cfg.sch.global_config;
-                gbl.loglevel = loglevel;
-                gbl.priority = 0;
-                gbl.policy = SCHED_OTHER;
-                gbl.reusable_coroutine_handle_limit = 1024; // give lots of headroom
-            }
-
-            // threadpool
-            {
-                // normalize scheduler configs
-                cfg.tp.worker_config = cfg.sch.global_config;
-                cfg.tp.count = std::thread::hardware_concurrency();
-            }
-
-            // blocking 
-            {
-                cfg.blk.reusable_block_worker_cache_size = 1;
-            }
-
-            // network 
-            {
-                // assume that network throughput is always going to be low enough 
-                // that we don't need to pay the extra context switching cost
-                cfg.net.thread_count = 1;
-            }
-
-
-            // start hce
-            lf = hce::initialize(cfg);
-        }
-
         // Block this thread on the scheduled coroutine by allowing the returned 
         // awaitable to go out of scope.
         hce::schedule(loop(ui, my_player, sim));
