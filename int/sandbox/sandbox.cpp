@@ -1,6 +1,6 @@
 #include <exception>
 #include <iostream>
-#include "sandbox.h"
+#include "sandbox/sandbox.h"
 #include "hce/core.hpp"
 #include "hce/chrono.hpp"
 #include "hce/timer.hpp"

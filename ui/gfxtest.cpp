@@ -3,10 +3,10 @@
 #include <emscripten.h>
 #endif
 
-#include "ui.h"
-#include "common.h"
-#include "bwgame.h"
-#include "replay.h"
+#include "ui/ui.h"
+#include "ui/common.h"
+#include "engine/bwgame.h"
+#include "engine/replay.h"
 
 #include <chrono>
 #include <thread>

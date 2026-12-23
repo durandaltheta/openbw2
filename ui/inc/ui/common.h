@@ -1,9 +1,7 @@
-#ifndef COMMON_H
-#define COMMON_H
-
-#include "../containers.h"
-#include "../strf.h"
-#include "../util.h"
+#pragma once 
+#include "engine/containers.h"
+#include "engine/strf.h"
+#include "engine/util.h"
 
 #include <mutex>
 
@@ -33,5 +31,3 @@ void xcept(const char* fmt, T&&... args) {
 }
 
 }
-
-#endif

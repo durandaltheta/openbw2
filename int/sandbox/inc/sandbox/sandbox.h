@@ -6,9 +6,9 @@
 // backend, so the exact same gameplay code runs in both.
 #pragma once 
 
-#include "ui.h"
-#include "bwgame.h"
-#include "replay_saver.h"
+#include "ui/ui.h"
+#include "engine/bwgame.h"
+#include "engine/replay_saver.h"
 #include "hce/core.hpp"
 
 #include <cstring>

@@ -1,6 +1,7 @@
+#pragma once
 #include "common.h"
-#include "../bwgame.h"
-#include "../replay.h"
+#include "engine/bwgame.h"
+#include "engine/replay.h"
 
 #include "native_window.h"
 #include "native_window_drawing.h"
@@ -2315,4 +2316,3 @@ struct ui_functions: ui_util_functions {
 };
 
 }
-

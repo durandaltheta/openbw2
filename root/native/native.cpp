@@ -17,8 +17,8 @@
 //   OPENBW_FOGTEST=<n>        assert fog of war is per-player in a 2-player melee
 //   OPENBW_REPCHECK=<rep>     play a real retail .rep through OpenBW; interop step 1
 
-#include "sandbox.h"
-#include "replay.h"
+#include "sandbox/sandbox.h"
+#include "engine/replay.h"
 
 #include <chrono>
 #include <thread>

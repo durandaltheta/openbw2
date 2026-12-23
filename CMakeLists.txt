@@ -1,19 +1,19 @@
 cmake_minimum_required(VERSION 3.5)
-project(openbw)
+project(openbw-hce)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fcoroutines")
 
-set(SDL2MIXER_OPUS OFF)
-set(SDL2MIXER_MOD_XMP OFF)
-set(SDL2MIXER_MOD OFF)
-set(SDL2MIXER_MIDI_FLUIDSYNTH OFF)
-set(SDL2MIXER_WAVPACK OFF)
-add_subdirectory(deps/SDL)
-add_subdirectory(deps/SDL_image)
-add_subdirectory(deps/SDL_mixer)
-add_subdirectory(deps/hermesconcurrencyengine)
+# dependencies
+add_subdirectory(deps)
+
+# core
 add_subdirectory(engine)
 add_subdirectory(ui)
+
+# integration
+add_subdirectory(int)
+
+# program root 
 add_subdirectory(root)
