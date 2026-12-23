@@ -88,7 +88,7 @@ hce::co<void> loop(play_ui& ui, int my_player, game_player& sim) {
             // launch the render + camera/selection input job
             ui_awt = hce::schedule([](play_ui& ui) -> hce::co<void> { 
                 try {
-                    ui.update(); 
+                    co_await hce::schedule(ui.update_co()); 
                 } catch (const std::exception& e) {
                     // Catches all standard library exceptions and derived custom exceptions
                     std::stringstream ss;

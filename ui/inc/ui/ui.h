@@ -7,6 +7,8 @@
 #include "native_window_drawing.h"
 #include "native_sound.h"
 
+#include "hce/core.hpp"
+
 namespace bwgame {
 
 struct vr4_entry {
@@ -821,7 +823,7 @@ struct ui_functions: ui_util_functions {
 	// sampled at tile centers — across every pixel, then remap through dark.pcx.
 	// This yields a soft gradient at vision boundaries. Applied over terrain and
 	// sprites, so anything in the dark is dimmed together.
-	void draw_fog(uint8_t* data, size_t data_pitch) {
+    hce::co<void> draw_fog(uint8_t* data, size_t data_pitch) {
 		uint8_t mask = (uint8_t)(1 << fog_player);
 		const uint8_t* dark = tileset_img.dark_pcx.data.data();
 
@@ -896,6 +898,8 @@ struct ui_functions: ui_util_functions {
 				row[sx] = dark[256 * level + row[sx]];
 			}
 		}
+
+		co_return;
 	}
 
 	// Is a sprite's tile explored by fog_player? (Used to hide sprites in the
@@ -948,7 +952,7 @@ struct ui_functions: ui_util_functions {
 		return player_position_is_visible(fog_player, position);
 	}
 
-	void draw_tiles(uint8_t* data, size_t data_pitch) {
+    hce::co<void> draw_tiles(uint8_t* data, size_t data_pitch) {
 
 		auto screen_tile = screen_tile_bounds();
 
@@ -1040,6 +1044,8 @@ struct ui_functions: ui_util_functions {
 			tile -= width;
 			tile += game_st.map_tile_width;
 		}
+
+		co_return;
 	}
 
 	a_vector<uint8_t> temporary_warp_texture_buffer;
@@ -1951,6 +1957,11 @@ struct ui_functions: ui_util_functions {
 	xy drag_screen_pos;
 
 	void update() {
+	    // blocks because of awt going out of scope
+        hce::schedule(update_co());
+    }
+
+    hce::co<void> update_co() {
 		auto now = clock.now();
 
 		if (now - last_fps >= std::chrono::seconds(1)) {
@@ -2204,9 +2215,9 @@ struct ui_functions: ui_util_functions {
 		if (screen_pos.x < 0) screen_pos.x = 0;
 
 		uint8_t* data = (uint8_t*)indexed_surface->lock();
-		draw_tiles(data, indexed_surface->pitch);
+		co_await hce::schedule(draw_tiles(data, indexed_surface->pitch));
 		draw_sprites(data, indexed_surface->pitch);
-		if (fog_player >= 0) draw_fog(data, indexed_surface->pitch);
+		if (fog_player >= 0) co_await hce::schedule(draw_fog(data, indexed_surface->pitch));
 
 		draw_callback(data, indexed_surface->pitch);
 
@@ -2237,6 +2248,8 @@ struct ui_functions: ui_util_functions {
 			rgba_surface->blit(&*window_surface, 0, 0);
 			wnd.update_surface();
 		}
+
+		co_return;
 	}
 
 	std::tuple<int, int, uint32_t*> get_rgba_buffer() {
