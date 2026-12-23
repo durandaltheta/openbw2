@@ -77,6 +77,7 @@ int run_windowed(const char* data_dir, const char* map_file, int my_player, race
 	ui.init();                                // sounds + all image/tileset data
 
 	data_loading::mpq_file<> map_loader(map_file);
+	setup_melee(sim.st(), map_loader, my_player, my_race);
 	setup_melee(ui.player.st(), map_loader, my_player, my_race);
 
 	ui.wnd.create("OpenBW Web", 0, 0, (int)screen_width, (int)screen_height);
