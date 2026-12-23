@@ -824,6 +824,39 @@ struct ui_functions: ui_util_functions {
 	// sampled at tile centers — across every pixel, then remap through dark.pcx.
 	// This yields a soft gradient at vision boundaries. Applied over terrain and
 	// sprites, so anything in the dark is dimmed together.
+    // Apply the fog overlay to a half-open range of screen rows [y0, y1).
+    // Called as a scheduled sub-job; each worker owns a disjoint set of rows.
+    // The level grid and blur must already be complete. Rows are independent.
+    hce::co<void> draw_fog_rows(uint8_t* data, size_t data_pitch,
+                                int y0, int y1,
+                                int base_tx, int base_ty, int gw, int gh,
+                                const uint8_t* dark) {
+        if (y0 >= y1) co_return;
+        for (int sy = y0; sy != y1; ++sy) {
+            int my = screen_pos.y + sy - 16;               // tile centers sit at +16
+            int ty = my >= 0 ? my / 32 : -((-my + 31) / 32);
+            int fy = my - ty * 32;                         // 0..31 within the cell
+            int gy = ty - base_ty;
+            if (gy < 0) gy = 0; else if (gy > gh - 2) gy = gh - 2;
+            const uint8_t* g0 = &fog_level_grid[(size_t)gy * gw];
+            const uint8_t* g1 = g0 + gw;
+            uint8_t* row = data + (size_t)sy * data_pitch;
+            for (int sx = 0; sx != (int)screen_width; ++sx) {
+                int mx = screen_pos.x + sx - 16;
+                int tx = mx >= 0 ? mx / 32 : -((-mx + 31) / 32);
+                int fx = mx - tx * 32;
+                int gx = tx - base_tx;
+                if (gx < 0) gx = 0; else if (gx > gw - 2) gx = gw - 2;
+                int top = g0[gx] * (32 - fx) + g0[gx + 1] * fx;
+                int bot = g1[gx] * (32 - fx) + g1[gx + 1] * fx;
+                int level = (top * (32 - fy) + bot * fy) >> 10;   // / (32*32)
+                if (level >= 31) continue;                        // fully lit
+                row[sx] = dark[256 * level + row[sx]];
+            }
+        }
+        co_return;
+    }
+
     hce::co<void> draw_fog(uint8_t* data, size_t data_pitch) {
 		uint8_t mask = (uint8_t)(1 << fog_player);
 		const uint8_t* dark = tileset_img.dark_pcx.data.data();
@@ -877,29 +910,30 @@ struct ui_functions: ui_util_functions {
 			}
 		}
 
-		for (int sy = 0; sy != (int)screen_height; ++sy) {
-			int my = screen_pos.y + sy - 16;               // tile centers sit at +16
-			int ty = my >= 0 ? my / 32 : -((-my + 31) / 32);
-			int fy = my - ty * 32;                         // 0..31 within the cell
-			int gy = ty - base_ty;
-			if (gy < 0) gy = 0; else if (gy > gh - 2) gy = gh - 2;
-			const uint8_t* g0 = &fog_level_grid[(size_t)gy * gw];
-			const uint8_t* g1 = g0 + gw;
-			uint8_t* row = data + (size_t)sy * data_pitch;
-			for (int sx = 0; sx != (int)screen_width; ++sx) {
-				int mx = screen_pos.x + sx - 16;
-				int tx = mx >= 0 ? mx / 32 : -((-mx + 31) / 32);
-				int fx = mx - tx * 32;
-				int gx = tx - base_tx;
-				if (gx < 0) gx = 0; else if (gx > gw - 2) gx = gw - 2;
-				int top = g0[gx] * (32 - fx) + g0[gx + 1] * fx;
-				int bot = g1[gx] * (32 - fx) + g1[gx + 1] * fx;
-				int level = (top * (32 - fy) + bot * fy) >> 10;   // / (32*32)
-				if (level >= 31) continue;                        // fully lit
-				row[sx] = dark[256 * level + row[sx]];
-			}
+		// Split the screen rows across the threadpool, same as draw_tiles.
+		// Grid construction and blur stay serial; the per-pixel overlay is the heavy part
+		// and each row is independent.
+		auto& workers = hce::service<hce::threadpool>::get().schedulers();
+		size_t n = workers.size();
+		if (n == 0 || screen_height == 0) co_return;
+
+		std::vector<hce::awt<void>> awts;
+		awts.reserve(n);
+
+		int rows = (int)screen_height;
+		int rows_per = (rows + (int)n - 1) / (int)n;
+		for (size_t i = 0; i < n; ++i) {
+			int y0 = (int)i * rows_per;
+			int y1 = y0 + rows_per;
+			if (y0 > rows) y0 = rows;
+			if (y1 > rows) y1 = rows;
+			awts.push_back(workers[i]->schedule(
+				draw_fog_rows(data, data_pitch, y0, y1, base_tx, base_ty, gw, gh, dark)));
 		}
 
+		for (auto& awt : awts) {
+			co_await std::move(awt);
+		}
 		co_return;
 	}
 
