@@ -602,7 +602,7 @@ int main(int argc, char** argv) {
 		return 1;
 	}
    
-    // initialize and hold onto hce memory
+    // initialize hce and hold onto the memory 
     auto lf = bwgame::hce_init();
 
 	if(getenv("OPENBW_SELFTEST")) {

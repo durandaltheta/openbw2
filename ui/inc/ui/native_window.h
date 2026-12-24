@@ -38,6 +38,7 @@ namespace native_window {
 		bool create(const char* title, int x, int y, int width, int height);
 		void get_cursor_pos(int* x, int* y);
 		bool peek_message(event_t& e);
+		void pump_events();
 		bool show_cursor(bool show);
 		bool get_key_state(int scancode);
 		bool get_mouse_button_state(int button);

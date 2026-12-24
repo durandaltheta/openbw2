@@ -824,6 +824,39 @@ struct ui_functions: ui_util_functions {
 	// sampled at tile centers — across every pixel, then remap through dark.pcx.
 	// This yields a soft gradient at vision boundaries. Applied over terrain and
 	// sprites, so anything in the dark is dimmed together.
+    // Apply the fog overlay to a half-open range of screen rows [y0, y1).
+    // Called as a scheduled sub-job; each worker owns a disjoint set of rows.
+    // The level grid and blur must already be complete. Rows are independent.
+    hce::co<void> draw_fog_rows(uint8_t* data, size_t data_pitch,
+                                int y0, int y1,
+                                int base_tx, int base_ty, int gw, int gh,
+                                const uint8_t* dark) {
+        if (y0 >= y1) co_return;
+        for (int sy = y0; sy != y1; ++sy) {
+            int my = screen_pos.y + sy - 16;               // tile centers sit at +16
+            int ty = my >= 0 ? my / 32 : -((-my + 31) / 32);
+            int fy = my - ty * 32;                         // 0..31 within the cell
+            int gy = ty - base_ty;
+            if (gy < 0) gy = 0; else if (gy > gh - 2) gy = gh - 2;
+            const uint8_t* g0 = &fog_level_grid[(size_t)gy * gw];
+            const uint8_t* g1 = g0 + gw;
+            uint8_t* row = data + (size_t)sy * data_pitch;
+            for (int sx = 0; sx != (int)screen_width; ++sx) {
+                int mx = screen_pos.x + sx - 16;
+                int tx = mx >= 0 ? mx / 32 : -((-mx + 31) / 32);
+                int fx = mx - tx * 32;
+                int gx = tx - base_tx;
+                if (gx < 0) gx = 0; else if (gx > gw - 2) gx = gw - 2;
+                int top = g0[gx] * (32 - fx) + g0[gx + 1] * fx;
+                int bot = g1[gx] * (32 - fx) + g1[gx + 1] * fx;
+                int level = (top * (32 - fy) + bot * fy) >> 10;   // / (32*32)
+                if (level >= 31) continue;                        // fully lit
+                row[sx] = dark[256 * level + row[sx]];
+            }
+        }
+        co_return;
+    }
+
     hce::co<void> draw_fog(uint8_t* data, size_t data_pitch) {
 		uint8_t mask = (uint8_t)(1 << fog_player);
 		const uint8_t* dark = tileset_img.dark_pcx.data.data();
@@ -877,29 +910,30 @@ struct ui_functions: ui_util_functions {
 			}
 		}
 
-		for (int sy = 0; sy != (int)screen_height; ++sy) {
-			int my = screen_pos.y + sy - 16;               // tile centers sit at +16
-			int ty = my >= 0 ? my / 32 : -((-my + 31) / 32);
-			int fy = my - ty * 32;                         // 0..31 within the cell
-			int gy = ty - base_ty;
-			if (gy < 0) gy = 0; else if (gy > gh - 2) gy = gh - 2;
-			const uint8_t* g0 = &fog_level_grid[(size_t)gy * gw];
-			const uint8_t* g1 = g0 + gw;
-			uint8_t* row = data + (size_t)sy * data_pitch;
-			for (int sx = 0; sx != (int)screen_width; ++sx) {
-				int mx = screen_pos.x + sx - 16;
-				int tx = mx >= 0 ? mx / 32 : -((-mx + 31) / 32);
-				int fx = mx - tx * 32;
-				int gx = tx - base_tx;
-				if (gx < 0) gx = 0; else if (gx > gw - 2) gx = gw - 2;
-				int top = g0[gx] * (32 - fx) + g0[gx + 1] * fx;
-				int bot = g1[gx] * (32 - fx) + g1[gx + 1] * fx;
-				int level = (top * (32 - fy) + bot * fy) >> 10;   // / (32*32)
-				if (level >= 31) continue;                        // fully lit
-				row[sx] = dark[256 * level + row[sx]];
-			}
+		// Split the screen rows across the threadpool, same as draw_tiles.
+		// Grid construction and blur stay serial; the per-pixel overlay is the heavy part
+		// and each row is independent.
+		auto& workers = hce::service<hce::threadpool>::get().schedulers();
+		size_t n = workers.size();
+		if (n == 0 || screen_height == 0) co_return;
+
+		std::vector<hce::awt<void>> awts;
+		awts.reserve(n);
+
+		int rows = (int)screen_height;
+		int rows_per = (rows + (int)n - 1) / (int)n;
+		for (size_t i = 0; i < n; ++i) {
+			int y0 = (int)i * rows_per;
+			int y1 = y0 + rows_per;
+			if (y0 > rows) y0 = rows;
+			if (y1 > rows) y1 = rows;
+			awts.push_back(workers[i]->schedule(
+				draw_fog_rows(data, data_pitch, y0, y1, base_tx, base_ty, gw, gh, dark)));
 		}
 
+		for (auto& awt : awts) {
+			co_await std::move(awt);
+		}
 		co_return;
 	}
 
@@ -1682,6 +1716,127 @@ struct ui_functions: ui_util_functions {
 		return r;
 	}
 
+	// Minimal 5x7 bitmap font for digits and a few letters (M/G/S/) .
+	// Each glyph is 5 columns of 7 bits (LSB = top).
+	static constexpr uint8_t font5x7[][5] = {
+		// 0-9
+		{0x3E,0x51,0x49,0x45,0x3E}, // 0
+		{0x00,0x42,0x7F,0x40,0x00}, // 1
+		{0x42,0x61,0x51,0x49,0x46}, // 2
+		{0x21,0x41,0x45,0x4B,0x31}, // 3
+		{0x18,0x14,0x12,0x7F,0x10}, // 4
+		{0x27,0x45,0x45,0x45,0x39}, // 5
+		{0x3C,0x4A,0x49,0x49,0x30}, // 6
+		{0x01,0x71,0x09,0x05,0x03}, // 7
+		{0x36,0x49,0x49,0x49,0x36}, // 8
+		{0x06,0x49,0x49,0x29,0x1E}, // 9
+		// M G S / (indices 10-13)
+		{0x7F,0x02,0x0C,0x02,0x7F}, // M
+		{0x3E,0x41,0x49,0x49,0x7A}, // G
+		{0x46,0x49,0x49,0x49,0x31}, // S
+		{0x40,0x20,0x10,0x08,0x04}, // /
+	};
+
+	void draw_glyph(uint8_t* data, size_t pitch, int x, int y, int glyph_index, uint8_t color, int scale = 2) {
+		if (glyph_index < 0 || glyph_index >= 14) return;
+		const auto& g = font5x7[glyph_index];
+		for (int col = 0; col < 5; ++col) {
+			uint8_t bits = g[col];
+			for (int row = 0; row < 7; ++row) {
+				if (bits & (1 << row)) {
+					for (int sy = 0; sy < scale; ++sy) {
+						for (int sx = 0; sx < scale; ++sx) {
+							int px = x + col * scale + sx;
+							int py = y + row * scale + sy;
+							if (px >= 0 && py >= 0 && px < (int)screen_width && py < (int)screen_height) {
+								data[py * pitch + px] = color;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	void draw_number(uint8_t* data, size_t pitch, int x, int y, int value, uint8_t color, int scale = 2) {
+		if (value < 0) value = 0;
+		char buf[16];
+		int n = 0;
+		do {
+			buf[n++] = '0' + (value % 10);
+			value /= 10;
+		} while (value && n < 15);
+		int advance = 5 * scale + scale;
+		for (int i = n - 1; i >= 0; --i) {
+			draw_glyph(data, pitch, x, y, buf[i] - '0', color, scale);
+			x += advance;
+		}
+	}
+
+	void draw_resources(uint8_t* data, size_t data_pitch) {
+		int pid = fog_player >= 0 ? fog_player : 0;
+		if (pid < 0 || pid >= 12) return;
+
+		int minerals = st.current_minerals[pid];
+		int gas = st.current_gas[pid];
+
+		int supply_used = 0;
+		int supply_avail = 0;
+		for (int r = 0; r < 3; ++r) {
+			supply_used += (int)st.supply_used[pid][r].integer_part();
+			supply_avail += (int)st.supply_available[pid][r].integer_part();
+		}
+
+		// Top-right quadrant, 4 columns. Col 0 empty, 1 mins, 2 gas, 3 supply.
+		int quad_x = (int)screen_width / 2;
+		int quad_w = (int)screen_width - quad_x;
+		int col_w = quad_w / 4;
+		int scale = 2;
+		int top_gap = 4;
+		int y = top_gap;
+		const uint8_t color_white = 255;
+
+		auto draw_centered = [&](int col, int value, int label_glyph) {
+			int cx = quad_x + col * col_w + col_w / 2;
+			int digit_count = 1;
+			int tmp = value;
+			while (tmp >= 10) { tmp /= 10; ++digit_count; }
+			int glyph_w = 5 * scale;
+			int gap = scale;
+			int text_w = glyph_w + gap + digit_count * (glyph_w + gap);
+			int start_x = cx - text_w / 2;
+			draw_glyph(data, data_pitch, start_x, y, label_glyph, color_white, scale);
+			draw_number(data, data_pitch, start_x + glyph_w + gap, y, value, color_white, scale);
+		};
+
+		draw_centered(1, minerals, 10); // M
+		draw_centered(2, gas,      11); // G
+
+		// Supply: used / avail
+		{
+			int col = 3;
+			int cx = quad_x + col * col_w + col_w / 2;
+			int used_digits = 1; int t = supply_used; while (t >= 10) { t /= 10; ++used_digits; }
+			int avail_digits = 1; t = supply_avail; while (t >= 10) { t /= 10; ++avail_digits; }
+			int glyph_w = 5 * scale;
+			int gap = scale;
+			// label + used + slash + avail
+			int text_w = glyph_w + gap
+			           + used_digits * (glyph_w + gap)
+			           + glyph_w + gap
+			           + avail_digits * (glyph_w + gap);
+			int start_x = cx - text_w / 2;
+
+			draw_glyph(data, data_pitch, start_x, y, 12, color_white, scale); // S
+			int x = start_x + glyph_w + gap;
+			draw_number(data, data_pitch, x, y, supply_used, color_white, scale);
+			x += used_digits * (glyph_w + gap);
+			draw_glyph(data, data_pitch, x, y, 13, color_white, scale); // /
+			x += glyph_w + gap;
+			draw_number(data, data_pitch, x, y, supply_avail, color_white, scale);
+		}
+	}
+
 	void draw_ui(uint8_t* data, size_t data_pitch) {
 		auto area = get_replay_slider_area();
 		if (area == rect{}) return;
@@ -2231,6 +2386,7 @@ struct ui_functions: ui_util_functions {
 		if (draw_ui_elements) {
 			draw_minimap(data, indexed_surface->pitch);
 			draw_ui(data, indexed_surface->pitch);
+			draw_resources(data, indexed_surface->pitch);
 		}
 		indexed_surface->unlock();
 
