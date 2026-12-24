@@ -75,6 +75,10 @@ struct window_impl {
 	std::array<bool, 512> key_state {};
 	std::array<bool, 6> mouse_button_state {};
 
+	void pump_events() {
+		SDL_PumpEvents();
+	}
+
 	bool peek_message(event_t& e) {
 		SDL_Event sdl_e;
 		while (SDL_PollEvent(&sdl_e)) {
@@ -86,6 +90,15 @@ struct window_impl {
 				e.mouse_y = sdl_e.motion.y;
 				e.mouse_xrel = sdl_e.motion.xrel;
 				e.mouse_yrel = sdl_e.motion.yrel;
+				// Coalesce consecutive motion events. A slow frame otherwise
+				// lets motion flood the SDL queue and drop clicks/keys.
+				{
+					SDL_Event next;
+					if (SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) > 0
+					    && next.type == SDL_MOUSEMOTION) {
+						continue;
+					}
+				}
 				return true;
 			case SDL_MOUSEBUTTONDOWN:
 				e.type = event_t::type_mouse_button_down;
@@ -182,6 +195,10 @@ void window::get_cursor_pos(int* x, int* y) {
 
 bool window::peek_message(event_t& e) {
 	return impl->peek_message(e);
+}
+
+void window::pump_events() {
+	if (impl) impl->pump_events();
 }
 
 bool window::show_cursor(bool show) {

@@ -1,7 +1,10 @@
 #include <exception>
 #include <iostream>
+#include <vector>
 #include "sandbox/sandbox.h"
 #include "hce/core.hpp"
+#include "hce/channel/unbuffered.hpp"
+#include "hce/channel/buffered.hpp"
 #include "hce/chrono.hpp"
 #include "hce/timer.hpp"
 
@@ -22,27 +25,171 @@ void fatal_error_str(a_string str) {
 
 }
 
-using namespace bwgame::ui;
+struct hce_context {
+    enum struct domain_e : uint8_t {
+        def,
+        sim,
+        ui,
+        DEDICATED_SIZE,
+        pgfx = DEDICATED_SIZE, // parallel graphics jobs
+        net,
+        SIZE
+    };
 
-hce::co<void> loop(play_ui& ui, int my_player, game_player& sim) {
+    static constexpr const uint8_t domain_dedicated_size =
+        static_cast<const uint8_t>(domain_e::DEDICATED_SIZE);
+
+    static constexpr const uint8_t domain_size =
+        static_cast<const uint8_t>(domain_e::SIZE);
+
+    static hce_context& get() {
+        static hce_context ctx;
+        return ctx;
+    }
+
+    void shutdown() {
+        sim_outgoing_ch.close();
+        ui_poke_ch.close();
+        ui_done_ch.close();
+    }
+
+    hce::scheduler& select_scheduler(domain_e d) {
+        if((uint8_t)d < domain_dedicated_schedulers.size()) {
+            return *domain_dedicated_schedulers[(uint8_t)d];
+        } else {
+            switch(d) {
+                case hce_context::domain_e::pgfx:
+                    return select_scheduler_round_robin(
+                            thread_local_round_robin_index());
+                default:
+                    return hce::threadpool::lightest();
+            }
+        }
+    }
+
+private:
+    hce_context() : 
+        domain_dedicated_schedulers(domain_dedicated_size),
+        sim_outgoing_ch(1024) // give a solid buffer 
+    { 
+        // assign dedicated domain scheduler pointers with an even distribution 
+        // across the threadpool
+        {
+            const auto& tpschs = hce::service<hce::threadpool>::get().schedulers();
+            uint8_t tpi = 0;
+
+            for(uint8_t i=0; i < domain_dedicated_schedulers.size(); ++i) {
+                domain_dedicated_schedulers[i] = &select_scheduler_round_robin(tpi);
+            }
+        }
+    }
+
+    static hce::scheduler& select_scheduler_round_robin(uint8_t& idx) {
+        auto& schs = hce::service<hce::threadpool>::get().schedulers();
+        auto& sch = *schs[idx];
+
+        ++idx;
+
+        if(idx >= schs.size()) {
+            // rotate back to 0
+            idx = 0;
+        }
+
+        return sch;
+    }
+
+    static uint8_t& thread_local_round_robin_index() {
+        thread_local uint8_t idx = 0;
+        return idx;
+    }
+
+    std::unique_ptr<hce::lifecycle> lifecycle;
+    std::vector<hce::scheduler*> domain_dedicated_schedulers;
+
+public:
+    hce::channel::buffered<a_vector<uint8_t>> sim_outgoing_ch;
+    hce::channel::unbuffered<uint8_t> ui_poke_ch;
+    hce::channel::unbuffered<uint8_t> ui_done_ch;
+};
+
+hce::co<void> ui_co(play_ui& ui) {
+    auto& ctx = hce_context::get();
+
+    // Keep the OS/SDL event queue pumped on a short interval so a long
+    // draw cannot cause the OS to drop clicks or keys. SDL_PollEvent only
+    // sees events that PumpEvents has moved in; without this the only
+    // pump is inside update_co, which can be blocked for tens of ms.
+    auto pump = [](play_ui& ui) -> hce::co<void> {
+        while(!ui.window_closed) {
+            if(ui.wnd) { ui.wnd.pump_events(); }
+            co_await hce::sleep(std::chrono::milliseconds(4));
+        }
+
+        co_return;
+    };
+
+    hce::awt<void> pump_awt;
+
     try {
+        // ensure the pump awaitable occurs on the *same* thread as this coro
+        pump_awt = hce::scheduler::local().schedule(pump(ui));
+        uint8_t nop = 0;
+
+        while(!ui.window_closed) {
+            if(co_await ctx.ui_poke_ch.recv(nop)) {
+                // send outgoing data to the simulation 
+                if(ui.outgoing.size()) {
+                    if(co_await ctx.sim_outgoing_ch.send(ui.outgoing)) {
+                        ui.outgoing.clear();
+                    } else {
+                        co_return;
+                    }
+                } 
+
+                co_await hce::scheduler::local().schedule(ui.update_co());
+            } else {
+                co_return;
+            }
+        }
+    } catch (const std::exception& e) {
+        // Catches all standard library exceptions and derived custom exceptions
+        std::stringstream ss;
+        ss << "bwgame::loop() ui.update Exception: " << e.what() << '\n';
+        ui::fatal_error_str(ss.str());
+    } catch (...) {
+        // Catches everything else (e.g., throw 42; or throw "error";)
+        std::stringstream ss;
+        ss << "bwgame::loop() ui.update Unknown non-standard exception caught\n";
+        ui::fatal_error_str(ss.str());
+    }
+
+    ctx.shutdown();
+    co_await std::move(pump_awt);
+    co_return; 
+}
+
+// algorithm which will be called on the simulation domain scheduler
+hce::co<void> sim_co(play_ui& ui, int my_player, game_player& sim) {
+    try {
+        auto& ctx = hce_context::get();
+
         // Advance the simulation in real time at "fastest" (~42ms per logical
         // frame). state_functions::next_frame() is the core sim step — NOT
         // replay_functions::next_frame, which would replay an (empty) action buffer.
         const auto frame_time = std::chrono::milliseconds(42);
         auto last_frame = hce::chrono::now();
 
+        // do nothing standin
+        uint8_t nop = 0;
+
         // ui render job 
-        hce::awt<void> ui_awt;
+        hce::awt<bool> ui_awt;
 
         // action draining functions
         action_state sim_action_st;
         action_functions sim_af(sim.st(), sim_action_st);
 
-        // outgoing action data
-        a_vector<uint8_t> outgoing;
-
-        while(!ui.window_closed) {
+        while(true) {
             auto now = hce::chrono::now();
             
             if(ui_awt.valid()) {
@@ -50,28 +197,34 @@ hce::co<void> loop(play_ui& ui, int my_player, game_player& sim) {
                 co_await std::move(ui_awt);
             }
 
-            // algorithm which will be called on the sim domain scheduler
             int steps = 0;
-
-            // swap the outgoing data
-            outgoing = std::move(ui.outgoing);
 
             while(now - last_frame >= frame_time && steps < 8) {
                 last_frame += frame_time;
                 ++steps;
+
                 /*
                  Input is serialized to command bytes (see bw_cmd), not applied 
                  directly, so drain and apply it before stepping — the native 
                  equivalent of the browser host's lockstep pump. Without this, 
                  orders would silently do nothing.
                  */
-                if(!outgoing.empty()) {
+                
+                // outgoing action data
+                a_vector<uint8_t> outgoing;
+
+                // consume outgoing data if it's available
+                if(co_await ctx.sim_outgoing_ch.try_recv(outgoing) == 
+                        hce::channel::result::closed) {
+                    co_return;
+                }
+
+                if(!outgoing.empty()){
                     apply_bw_commands(
                             sim_af, 
                             my_player, 
                             outgoing.data(), 
                             outgoing.size());
-                    outgoing.clear();
                 }
 
                 // proceed in the simulation
@@ -82,49 +235,43 @@ hce::co<void> loop(play_ui& ui, int my_player, game_player& sim) {
             // by the simulation processing cycle followed by a big copy
             co_await hce::yield<void>();
 
-            // copy the sim game state to the ui for rendering
+            // copy the sim game state to the ui for rendering. Safe to do this 
+            // because UI is blocked after we await ui_awt until we pass
+            // something through the ui_poke_ch.
             state_copier(sim.st(), ui.player.st())();
 
-            // launch the render + camera/selection input job
-            ui_awt = hce::schedule([](play_ui& ui) -> hce::co<void> { 
-                try {
-                    co_await hce::schedule(ui.update_co()); 
-                } catch (const std::exception& e) {
-                    // Catches all standard library exceptions and derived custom exceptions
-                    std::stringstream ss;
-                    ss << "bwgame::loop() ui.update Exception: " << e.what() << '\n';
-                    fatal_error_str(ss.str());
-                } catch (...) {
-                    // Catches everything else (e.g., throw 42; or throw "error";)
-                    std::stringstream ss;
-                    ss << "bwgame::loop() ui.update Unknown non-standard exception caught\n";
-                    fatal_error_str(ss.str());
+            // poke the ui coroutine awake
+            if(co_await ctx.ui_poke_ch.send(0)) {
+                // get a new awaitable for UI job being blocked
+                ui_awt = ctx.ui_done_ch.recv(nop);
+
+                auto target = now + std::chrono::milliseconds(4);
+                now = hce::chrono::now();
+
+                // sleep only as long as necessary
+                if(now < target) {
+                    co_await hce::sleep(target - now);
                 }
-                co_return; 
-            }(ui));
-
-            auto target = now + std::chrono::milliseconds(4);
-            now = hce::chrono::now();
-
-            // sleep only as long as necessary
-            if(now < target) {
-                co_await hce::sleep(target - now);
+            } else {
+                co_return;
             }
         }
     } catch (const std::exception& e) {
         // Catches all standard library exceptions and derived custom exceptions
         std::stringstream ss;
         ss << "bwgame::loop() Exception: " << e.what() << '\n';
-        fatal_error_str(ss.str());
+        ui::fatal_error_str(ss.str());
     } catch (...) {
         // Catches everything else (e.g., throw 42; or throw "error";)
         std::stringstream ss;
         ss << "bwgame::loop() Unknown non-standard exception caught\n";
-        fatal_error_str(ss.str());
+        ui::fatal_error_str(ss.str());
     }
 
     co_return;
 }
+
+using namespace bwgame::ui;
 
 std::unique_ptr<hce::lifecycle> hce_init() {
     // disable most hce log messages
@@ -171,16 +318,23 @@ std::unique_ptr<hce::lifecycle> hce_init() {
         cfg.net.thread_count = 1;
     }
 
-
     // start hce
     return hce::initialize(cfg);
 }
 
 void run(play_ui& ui, int my_player, game_player& sim) {
     try {
-        // Block this thread on the scheduled coroutine by allowing the returned 
-        // awaitable to go out of scope.
-        hce::schedule(loop(ui, my_player, sim));
+        auto& ctx = hce_context::get();
+
+        // launch the simulation job on the simulation domain thread
+        auto sim_awt = ctx.select_scheduler(hce_context::domain_e::sim).schedule(
+                sim_co(ui, my_player, sim));
+
+        // launch the render + camera/selection input job on the ui domain thread
+        auto ui_awt = ctx.select_scheduler(hce_context::domain_e::ui).schedule(
+                ui_co(ui));
+
+        // blocks on awaitables going out of scope till the jobs finish
     } catch (const std::exception& e) {
         // Catches all standard library exceptions and derived custom exceptions
         std::stringstream ss;

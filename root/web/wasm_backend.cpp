@@ -68,6 +68,10 @@ bool window::peek_message(event_t& e) {
 	return true;
 }
 
+void window::pump_events() {
+	// Events are pushed directly by the JS exports; nothing to pump.
+}
+
 bool window::show_cursor(bool) { return true; }
 
 bool window::get_key_state(int scancode) {
@@ -112,7 +116,13 @@ OPENBW_EXPORT(openbw_mouse_move) void openbw_mouse_move(int x, int y) {
 	e.type = ev_t::type_mouse_motion;
 	e.mouse_x = x; e.mouse_y = y;
 	e.button_state = g_window->button_state;
-	g_window->events.push_back(e);
+	// Coalesce with the previous motion so a slow frame cannot grow the
+	// queue without bound and delay or drop clicks/keys.
+	if (!g_window->events.empty() && g_window->events.back().type == ev_t::type_mouse_motion) {
+		g_window->events.back() = e;
+	} else {
+		g_window->events.push_back(e);
+	}
 }
 
 // button: SDL-style 1=left, 2=middle, 3=right
