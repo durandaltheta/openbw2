@@ -147,6 +147,10 @@ hce::co<void> ui_co(play_ui& ui) {
                 } 
 
                 co_await hce::scheduler::local().schedule(ui.update_co());
+
+                if(!co_await ctx.ui_done_ch.send(0)) {
+                    co_return;
+                }
             } else {
                 co_return;
             }
