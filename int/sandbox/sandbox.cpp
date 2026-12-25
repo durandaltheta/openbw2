@@ -3,8 +3,8 @@
 #include <vector>
 #include "sandbox/sandbox.h"
 #include "hce/core.hpp"
-#include "hce/channel/unbuffered.hpp"
 #include "hce/channel/buffered.hpp"
+#include "hce/barrier.hpp"
 #include "hce/chrono.hpp"
 #include "hce/timer.hpp"
 
@@ -49,8 +49,6 @@ struct hce_context {
 
     void shutdown() {
         sim_outgoing_ch.close();
-        ui_poke_ch.close();
-        ui_done_ch.close();
     }
 
     hce::scheduler& select_scheduler(domain_e d) {
@@ -70,7 +68,9 @@ struct hce_context {
 private:
     hce_context() : 
         domain_dedicated_schedulers(domain_dedicated_size),
-        sim_outgoing_ch(1024) // give a solid buffer 
+        sim_outgoing_ch(1024), // give a solid buffer 
+        ui_done_barr(2),
+        sim_done_barr(2)
     { 
         // assign dedicated domain scheduler pointers with an even distribution 
         // across the threadpool
@@ -108,8 +108,8 @@ private:
 
 public:
     hce::channel::buffered<a_vector<uint8_t>> sim_outgoing_ch;
-    hce::channel::unbuffered<uint8_t> ui_poke_ch;
-    hce::channel::unbuffered<uint8_t> ui_done_ch;
+    hce::barrier<> ui_done_barr;
+    hce::barrier<> sim_done_barr;
 };
 
 hce::co<void> ui_co(play_ui& ui) {
@@ -136,24 +136,19 @@ hce::co<void> ui_co(play_ui& ui) {
         uint8_t nop = 0;
 
         while(!ui.window_closed) {
-            if(co_await ctx.ui_poke_ch.recv(nop)) {
-                // send outgoing data to the simulation 
-                if(ui.outgoing.size()) {
-                    if(co_await ctx.sim_outgoing_ch.send(ui.outgoing)) {
-                        ui.outgoing.clear();
-                    } else {
-                        co_return;
-                    }
-                } 
+            co_await ctx.sim_done_barr.arrive_and_wait();
 
-                co_await hce::scheduler::local().schedule(ui.update_co());
-
-                if(!co_await ctx.ui_done_ch.send(0)) {
+            // send outgoing data to the simulation 
+            if(ui.outgoing.size()) {
+                if(co_await ctx.sim_outgoing_ch.send(ui.outgoing)) {
+                    ui.outgoing.clear();
+                } else {
                     co_return;
                 }
-            } else {
-                co_return;
-            }
+            } 
+
+            co_await hce::scheduler::local().schedule(ui.update_co());
+            co_await ctx.ui_done_barr.arrive_and_wait();
         }
     } catch (const std::exception& e) {
         // Catches all standard library exceptions and derived custom exceptions
@@ -187,7 +182,7 @@ hce::co<void> sim_co(play_ui& ui, int my_player, game_player& sim) {
         uint8_t nop = 0;
 
         // ui render job 
-        hce::awt<bool> ui_awt;
+        hce::awt<void> ui_awt;
 
         // action draining functions
         action_state sim_action_st;
@@ -241,23 +236,21 @@ hce::co<void> sim_co(play_ui& ui, int my_player, game_player& sim) {
 
             // copy the sim game state to the ui for rendering. Safe to do this 
             // because UI is blocked after we await ui_awt until we pass
-            // something through the ui_poke_ch.
+            // something through the ui_done_barr.
             state_copier(sim.st(), ui.player.st())();
 
             // poke the ui coroutine awake
-            if(co_await ctx.ui_poke_ch.send(0)) {
-                // get a new awaitable for UI job being blocked
-                ui_awt = ctx.ui_done_ch.recv(nop);
+            co_await ctx.sim_done_barr.arrive_and_wait();
 
-                auto target = now + std::chrono::milliseconds(4);
-                now = hce::chrono::now();
+            // get a new awaitable for UI job being blocked
+            ui_awt = ctx.ui_done_barr.arrive_and_wait();
 
-                // sleep only as long as necessary
-                if(now < target) {
-                    co_await hce::sleep(target - now);
-                }
-            } else {
-                co_return;
+            auto target = now + std::chrono::milliseconds(4);
+            now = hce::chrono::now();
+
+            // sleep only as long as necessary
+            if(now < target) {
+                co_await hce::sleep(target - now);
             }
         }
     } catch (const std::exception& e) {
