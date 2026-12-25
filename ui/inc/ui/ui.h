@@ -824,6 +824,57 @@ struct ui_functions: ui_util_functions {
 	// sampled at tile centers — across every pixel, then remap through dark.pcx.
 	// This yields a soft gradient at vision boundaries. Applied over terrain and
 	// sprites, so anything in the dark is dimmed together.
+    // Fill fog_level_grid rows [gy0, gy1). Read-only on map tiles.
+    hce::co<void> fill_fog_level_rows(int gy0, int gy1,
+                                      int base_tx, int base_ty, int gw,
+                                      int mw, int mh, uint8_t mask) {
+        if (gy0 >= gy1) co_return;
+        for (int gy = gy0; gy != gy1; ++gy) {
+            for (int gx = 0; gx != gw; ++gx) {
+                int tx = base_tx + gx, ty = base_ty + gy;
+                tx = tx < 0 ? 0 : tx >= mw ? mw - 1 : tx;
+                ty = ty < 0 ? 0 : ty >= mh ? mh - 1 : ty;
+                fog_level_grid[(size_t)gy * gw + gx] = (uint8_t)fog_tile_level(tx, ty, mask);
+            }
+        }
+        co_return;
+    }
+
+    // Horizontal box blur: fog_level_grid -> fog_blur_grid, rows [gy0, gy1).
+    hce::co<void> blur_fog_h_rows(int gy0, int gy1, int gw, int R, int win) {
+        if (gy0 >= gy1) co_return;
+        for (int gy = gy0; gy != gy1; ++gy) {
+            const uint8_t* src = &fog_level_grid[(size_t)gy * gw];
+            uint8_t* dst = &fog_blur_grid[(size_t)gy * gw];
+            for (int gx = 0; gx != gw; ++gx) {
+                int s = 0;
+                for (int dx = -R; dx <= R; ++dx) {
+                    int xx = gx + dx; if (xx < 0) xx = 0; else if (xx >= gw) xx = gw - 1;
+                    s += src[xx];
+                }
+                dst[gx] = (uint8_t)(s / win);
+            }
+        }
+        co_return;
+    }
+
+    // Vertical box blur: fog_blur_grid -> fog_level_grid, output rows [gy0, gy1).
+    // Safe to split by output row; horizontal pass must already be complete.
+    hce::co<void> blur_fog_v_rows(int gy0, int gy1, int gw, int gh, int R, int win) {
+        if (gy0 >= gy1) co_return;
+        for (int gy = gy0; gy != gy1; ++gy) {
+            for (int gx = 0; gx != gw; ++gx) {
+                int s = 0;
+                for (int dy = -R; dy <= R; ++dy) {
+                    int yy = gy + dy; if (yy < 0) yy = 0; else if (yy >= gh) yy = gh - 1;
+                    s += fog_blur_grid[(size_t)yy * gw + gx];
+                }
+                fog_level_grid[(size_t)gy * gw + gx] = (uint8_t)(s / win);
+            }
+        }
+        co_return;
+    }
+
     // Apply the fog overlay to a half-open range of screen rows [y0, y1).
     // Called as a scheduled sub-job; each worker owns a disjoint set of rows.
     // The level grid and blur must already be complete. Rows are independent.
@@ -869,15 +920,49 @@ struct ui_functions: ui_util_functions {
 		int gh = (int)(tb.to.y - tb.from.y) + 3;
 		fog_level_grid.resize((size_t)gw * gh);
 		int mw = (int)game_st.map_tile_width, mh = (int)game_st.map_tile_height;
-		for (int gy = 0; gy != gh; ++gy)
-			for (int gx = 0; gx != gw; ++gx) {
-				// Clamp samples to the map edge, so tiles beyond the map (which read as
-				// unexplored/black) don't darken the real edge terrain via the blur/lerp.
-				int tx = base_tx + gx, ty = base_ty + gy;
-				tx = tx < 0 ? 0 : tx >= mw ? mw - 1 : tx;
-				ty = ty < 0 ? 0 : ty >= mh ? mh - 1 : ty;
-				fog_level_grid[(size_t)gy * gw + gx] = (uint8_t)fog_tile_level(tx, ty, mask);
+
+		auto& workers = hce::service<hce::threadpool>::get().schedulers();
+		size_t n = workers.size();
+
+		// Grid fill, then separable blur. Each stage is row-parallel and joined
+		// before the next so readers see a complete buffer. Real member helpers
+		// (not temporary coroutine lambdas) so the closure outlives the co.
+		auto schedule_gy_co = [&](auto&& launch, int limit) -> hce::co<void> {
+			if (n == 0 || limit <= 0) co_return;
+			int per = (limit + (int)n - 1) / (int)n;
+			std::vector<hce::awt<void>> awts;
+			awts.reserve(n);
+			for (size_t i = 0; i < n; ++i) {
+				int y0 = (int)i * per;
+				int y1 = y0 + per;
+				if (y0 > limit) y0 = limit;
+				if (y1 > limit) y1 = limit;
+				if (y0 >= y1) continue;
+				awts.push_back(workers[i]->schedule(launch(y0, y1)));
 			}
+			for (auto& awt : awts) co_await std::move(awt);
+			co_return;
+		};
+
+		auto schedule_gy = [&](auto&& launch, int limit) -> hce::awt<void> {
+            return hce::schedule(
+                    schedule_gy_co(
+                        std::forward<decltype(launch)>(launch), limit));
+        };
+
+		if (n == 0 || gh <= 0) {
+			for (int gy = 0; gy != gh; ++gy)
+				for (int gx = 0; gx != gw; ++gx) {
+					int tx = base_tx + gx, ty = base_ty + gy;
+					tx = tx < 0 ? 0 : tx >= mw ? mw - 1 : tx;
+					ty = ty < 0 ? 0 : ty >= mh ? mh - 1 : ty;
+					fog_level_grid[(size_t)gy * gw + gx] = (uint8_t)fog_tile_level(tx, ty, mask);
+				}
+		} else {
+			co_await schedule_gy([&](int y0, int y1) {
+				return fill_fog_level_rows(y0, y1, base_tx, base_ty, gw, mw, mh, mask);
+			}, gh);
+		}
 
 		// Soften the per-tile levels with a small separable box blur before interpolating,
 		// so the vision boundary is a smooth curve instead of tracing the 32px tile grid
@@ -886,35 +971,41 @@ struct ui_functions: ui_util_functions {
 		if (int R = fog_blur_radius) {
 			fog_blur_grid.resize((size_t)gw * gh);
 			int win = 2 * R + 1;
-			for (int gy = 0; gy != gh; ++gy) {   // horizontal pass -> fog_blur_grid
-				const uint8_t* src = &fog_level_grid[(size_t)gy * gw];
-				uint8_t* dst = &fog_blur_grid[(size_t)gy * gw];
-				for (int gx = 0; gx != gw; ++gx) {
-					int s = 0;
-					for (int dx = -R; dx <= R; ++dx) {
-						int xx = gx + dx; if (xx < 0) xx = 0; else if (xx >= gw) xx = gw - 1;
-						s += src[xx];
-					}
-					dst[gx] = (uint8_t)(s / win);
-				}
-			}
-			for (int gx = 0; gx != gw; ++gx) {   // vertical pass -> fog_level_grid
+			if (n == 0 || gh <= 0) {
 				for (int gy = 0; gy != gh; ++gy) {
-					int s = 0;
-					for (int dy = -R; dy <= R; ++dy) {
-						int yy = gy + dy; if (yy < 0) yy = 0; else if (yy >= gh) yy = gh - 1;
-						s += fog_blur_grid[(size_t)yy * gw + gx];
+					const uint8_t* src = &fog_level_grid[(size_t)gy * gw];
+					uint8_t* dst = &fog_blur_grid[(size_t)gy * gw];
+					for (int gx = 0; gx != gw; ++gx) {
+						int s = 0;
+						for (int dx = -R; dx <= R; ++dx) {
+							int xx = gx + dx; if (xx < 0) xx = 0; else if (xx >= gw) xx = gw - 1;
+							s += src[xx];
+						}
+						dst[gx] = (uint8_t)(s / win);
 					}
-					fog_level_grid[(size_t)gy * gw + gx] = (uint8_t)(s / win);
 				}
+				for (int gy = 0; gy != gh; ++gy) {
+					for (int gx = 0; gx != gw; ++gx) {
+						int s = 0;
+						for (int dy = -R; dy <= R; ++dy) {
+							int yy = gy + dy; if (yy < 0) yy = 0; else if (yy >= gh) yy = gh - 1;
+							s += fog_blur_grid[(size_t)yy * gw + gx];
+						}
+						fog_level_grid[(size_t)gy * gw + gx] = (uint8_t)(s / win);
+					}
+				}
+			} else {
+				co_await schedule_gy([&](int y0, int y1) {
+					return blur_fog_h_rows(y0, y1, gw, R, win);
+				}, gh);
+				co_await schedule_gy([&](int y0, int y1) {
+					return blur_fog_v_rows(y0, y1, gw, gh, R, win);
+				}, gh);
 			}
 		}
 
 		// Split the screen rows across the threadpool, same as draw_tiles.
-		// Grid construction and blur stay serial; the per-pixel overlay is the heavy part
-		// and each row is independent.
-		auto& workers = hce::service<hce::threadpool>::get().schedulers();
-		size_t n = workers.size();
+		// Grid and blur are done; the per-pixel overlay is independent per row.
 		if (n == 0 || screen_height == 0) co_return;
 
 		std::vector<hce::awt<void>> awts;
@@ -1678,21 +1769,18 @@ struct ui_functions: ui_util_functions {
 	// click mappings (move_minimap etc.) are ratio-based and adapt automatically.
 	double minimap_scale = 1;
 
-	virtual void draw_minimap(uint8_t* data, size_t data_pitch) {
-		auto area = get_minimap_area();
-		size_t mw = area.to.x - area.from.x;
-		size_t mh = area.to.y - area.from.y;
-		size_t tw = game_st.map_tile_width, th = game_st.map_tile_height;
-		if (!mw || !mh || area.from == area.to) return;
-		fill_rectangle(data, data_pitch, area, 0);
-		line_rectangle(data, data_pitch, {area.from - xy(1, 1), area.to + xy(1, 1)}, (uint8_t)tileset_img.minimap_border_color);
-
-		uint8_t* p = data + data_pitch * (size_t)area.from.y + (size_t)area.from.x;
-
-		size_t pitch = data_pitch - mw;
-		uint8_t fog_mask = fog_player >= 0 ? (uint8_t)(1 << fog_player) : 0;
-		for (size_t y = 0; y != mh; ++y) {
+	// Terrain color for minimap rows [y0, y1). Writes disjoint scanlines.
+	// Unit dots and the view rectangle stay serial in the caller.
+	hce::co<void> draw_minimap_terrain_rows(uint8_t* data, size_t data_pitch,
+	                                        int area_x, int area_y,
+	                                        size_t mw, size_t mh,
+	                                        size_t y0, size_t y1,
+	                                        size_t tw, size_t th,
+	                                        uint8_t fog_mask) {
+		if (y0 >= y1) co_return;
+		for (size_t y = y0; y != y1; ++y) {
 			size_t ty = y * th / mh;
+			uint8_t* p = data + data_pitch * (area_y + (int)y) + area_x;
 			for (size_t x = 0; x != mw; ++x) {
 				size_t tx = x * tw / mw;
 				uint8_t out;
@@ -1713,7 +1801,61 @@ struct ui_functions: ui_util_functions {
 					out = tileset_img.dark_pcx.data[256 * fog_tile_level((int)tx, (int)ty, fog_mask) + out];
 				*p++ = out;
 			}
-			p += pitch;
+		}
+		co_return;
+	}
+
+	virtual hce::co<void> draw_minimap(uint8_t* data, size_t data_pitch) {
+		auto area = get_minimap_area();
+		size_t mw = area.to.x - area.from.x;
+		size_t mh = area.to.y - area.from.y;
+		size_t tw = game_st.map_tile_width, th = game_st.map_tile_height;
+		if (!mw || !mh || area.from == area.to) co_return;
+		fill_rectangle(data, data_pitch, area, 0);
+		line_rectangle(data, data_pitch, {area.from - xy(1, 1), area.to + xy(1, 1)}, (uint8_t)tileset_img.minimap_border_color);
+
+		uint8_t fog_mask = fog_player >= 0 ? (uint8_t)(1 << fog_player) : 0;
+		auto& workers = hce::service<hce::threadpool>::get().schedulers();
+		size_t n = workers.size();
+		if (n == 0) {
+			co_await hce::schedule(
+			        draw_minimap_terrain_rows(
+			            data, 
+			            data_pitch,
+                        area.from.x, 
+                        area.from.y, 
+                        mw, 
+                        mh, 
+                        0, 
+                        mh, 
+                        tw, 
+                        th, 
+                        fog_mask));
+		} else {
+			size_t per = (mh + n - 1) / n;
+			std::vector<hce::awt<void>> awts;
+			awts.reserve(n);
+			for (size_t i = 0; i < n; ++i) {
+				size_t y0 = i * per;
+				size_t y1 = y0 + per;
+				if (y0 > mh) y0 = mh;
+				if (y1 > mh) y1 = mh;
+				if (y0 >= y1) continue;
+				awts.push_back(workers[i]->schedule(
+					draw_minimap_terrain_rows(
+					    data, 
+					    data_pitch,
+						area.from.x, 
+						area.from.y, 
+						mw, 
+						mh, 
+						y0, 
+						y1, 
+						tw, 
+						th, 
+						fog_mask)));
+			}
+			for (auto& awt : awts) co_await std::move(awt);
 		}
 
 		for (size_t i = 12; i != 0;) {
@@ -1748,7 +1890,7 @@ struct ui_functions: ui_util_functions {
 		view_rect.to = view_rect.from + xy(std::max<size_t>(1, (size_t)((view_width + 31) / 32u) * mw / tw),
 		                                   std::max<size_t>(1, (size_t)((view_height + 31) / 32u) * mh / th));
 		line_rectangle(data, data_pitch, view_rect, 255);
-
+		co_return;
 	}
 
 	int replay_frame = 0;
@@ -2436,7 +2578,7 @@ struct ui_functions: ui_util_functions {
 		draw_callback(data, indexed_surface->pitch);
 
 		if (draw_ui_elements) {
-			draw_minimap(data, indexed_surface->pitch);
+			co_await hce::schedule(draw_minimap(data, indexed_surface->pitch));
 			draw_ui(data, indexed_surface->pitch);
 			draw_resources(data, indexed_surface->pitch);
 		}

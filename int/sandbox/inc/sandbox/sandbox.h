@@ -2301,13 +2301,13 @@ struct play_ui : ui_functions {
 	static const int PING_CONV = PING_STEP * PING_NSTEPS;   // 1.2 s sweeping in
 	static const int PING_BOX = 48;      // 0.8 s of the landed box blinking
 	static const int PING_HALF = 8;      // the landed box is a fixed 17 px square
-	void draw_minimap(uint8_t* data, size_t data_pitch) override {
-		ui_functions::draw_minimap(data, data_pitch);
-		if (alerts.empty()) return;
+	hce::co<void> draw_minimap(uint8_t* data, size_t data_pitch) override {
+		co_await hce::schedule(ui_functions::draw_minimap(data, data_pitch));
+		if (alerts.empty()) co_return;
 		rect area = get_minimap_area();
 		size_t mw = area.to.x - area.from.x, mh = area.to.y - area.from.y;
 		size_t tw = game_st.map_tile_width, th = game_st.map_tile_height;
-		if (!mw || !mh || area.from == area.to) return;
+		if (!mw || !mh || area.from == area.to) co_return;
 		// Map px -> minimap px under the current minimap_scale.
 		auto mini = [&](xy p) {
 			return area.from + xy((int)((size_t)(p.x / 32) * mw / tw), (int)((size_t)(p.y / 32) * mh / th));
@@ -2380,6 +2380,7 @@ struct play_ui : ui_functions {
 				fill({{box.to.x, box.from.y}, {box.to.x + 2, box.to.y}}, bc);               // right
 			}
 		}
+		co_return;
 	}
 
 	// --- The original BW mouse cursors (cursor\*.grp): the animated green arrow, the
