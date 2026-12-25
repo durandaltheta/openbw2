@@ -1493,49 +1493,15 @@ struct ui_functions: ui_util_functions {
 		if (to_y >= game_st.map_tile_height - 4) to_y = game_st.map_tile_height - 1;
 		else to_y += 4;
 
-		// Parallel collection of visible sprites across tile rows
-		auto& workers = hce::service<hce::threadpool>::get().schedulers();
-		size_t n = workers.size();
-		if (n == 0 || from_y >= to_y) {
-			// fallback sequential
-			for (size_t y = from_y; y != to_y; ++y) {
-				for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
-					if (s_hidden(sprite)) continue;
-					sorted_sprites.emplace_back(sprite_depth_order(sprite), sprite);
-				}
-			}
-		} else {
-			size_t rows = to_y - from_y;
-			size_t rows_per = (rows + n - 1) / n;
-			std::vector<std::vector<std::pair<uint32_t, const sprite_t*>>> locals(n);
-			std::vector<hce::awt<void>> awts;
-			awts.reserve(n);
-
-			for (size_t i = 0; i < n; ++i) {
-				size_t y0 = from_y + i * rows_per;
-				size_t y1 = std::min(y0 + rows_per, to_y);
-				if (y0 >= y1) continue;
-
-				awts.push_back(workers[i]->schedule([this, y0, y1, &locals, i]() -> hce::co<void> {
-					auto& local = locals[i];
-					local.reserve(64);
-					for (size_t y = y0; y != y1; ++y) {
-						for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
-							if (s_hidden(sprite)) continue;
-							local.emplace_back(sprite_depth_order(sprite), sprite);
-						}
-					}
-					co_return;
-				}()));
-			}
-
-			for (auto& awt : awts) {
-				co_await std::move(awt);
-			}
-
-			// merge
-			for (auto& local : locals) {
-				sorted_sprites.insert(sorted_sprites.end(), local.begin(), local.end());
+		// Collection must stay sequential. sprites_on_tile_line is an
+		// a_vector<intrusive_list<>> that state_copier move-assigns into on
+		// every frame. Concurrent iteration (even pure reads) races with that
+		// and with the list's own non-atomic header/link updates, producing
+		// the garbage this-pointers seen in the segfaults.
+		for (size_t y = from_y; y != to_y; ++y) {
+			for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
+				if (s_hidden(sprite)) continue;
+				sorted_sprites.emplace_back(sprite_depth_order(sprite), sprite);
 			}
 		}
 
