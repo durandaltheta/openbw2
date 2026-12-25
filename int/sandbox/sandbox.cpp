@@ -26,13 +26,22 @@ void fatal_error_str(a_string str) {
 }
 
 struct hce_context {
+    // The reason for domains is to generally avoid scheduling highly recurrent 
+    // jobs on the default global scheduler. Other things may randomly schedule 
+    // on the global, and always scheduling a different tagged thread limits 
+    // random churn. 
+    //
+    // Non-dedicated domains need a scheduling strategy as well, but it may 
+    // be round robin or even polling workers for scheduling load to find the 
+    // lightest (more aggressive load balancing).
     enum struct domain_e : uint8_t {
-        def,
-        sim,
-        ui,
+        def, // default global scheduler
+        sim, // simulation tagged thread
+        ui,  // ui tagged thread
         DEDICATED_SIZE,
-        pgfx = DEDICATED_SIZE, // parallel graphics jobs
-        net,
+        parallel = DEDICATED_SIZE,  // aggressively parallel jobs
+        net, // network driven work
+        other, // anything else
         SIZE
     };
 
@@ -56,7 +65,7 @@ struct hce_context {
             return *domain_dedicated_schedulers[(uint8_t)d];
         } else {
             switch(d) {
-                case hce_context::domain_e::pgfx:
+                case hce_context::domain_e::parallel:
                     return select_scheduler_round_robin(
                             thread_local_round_robin_index());
                 default:
