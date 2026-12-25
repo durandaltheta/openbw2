@@ -1478,6 +1478,26 @@ struct ui_functions: ui_util_functions {
 
 	a_vector<std::pair<uint32_t, const sprite_t*>> sorted_sprites;
 
+	// Collect visible sprites for a half-open range of tile rows [y0, y1)
+	// into *out. Scheduled as a sub-job; each worker owns a disjoint y range
+	// and its own output vector. Must be a real member (not a temporary
+	// coroutine lambda): GCC treats the closure as a pointer that must
+	// outlive the coroutine, and a temporary dies at the end of the
+	// schedule() full-expression (GCC PR 95111).
+	hce::co<void> collect_sprite_rows(
+			size_t y0, size_t y1,
+			std::vector<std::pair<uint32_t, const sprite_t*>>* out) {
+		if (y0 >= y1) co_return;
+		out->reserve(64);
+		for (size_t y = y0; y != y1; ++y) {
+			for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
+				if (s_hidden(sprite)) continue;
+				out->emplace_back(sprite_depth_order(sprite), sprite);
+			}
+		}
+		co_return;
+	}
+
 	hce::co<void> draw_sprites(uint8_t* data, size_t data_pitch) {
 
 		image_draw_queue.clear();
@@ -1493,15 +1513,40 @@ struct ui_functions: ui_util_functions {
 		if (to_y >= game_st.map_tile_height - 4) to_y = game_st.map_tile_height - 1;
 		else to_y += 4;
 
-		// Collection must stay sequential. sprites_on_tile_line is an
-		// a_vector<intrusive_list<>> that state_copier move-assigns into on
-		// every frame. Concurrent iteration (even pure reads) races with that
-		// and with the list's own non-atomic header/link updates, producing
-		// the garbage this-pointers seen in the segfaults.
-		for (size_t y = from_y; y != to_y; ++y) {
-			for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
-				if (s_hidden(sprite)) continue;
-				sorted_sprites.emplace_back(sprite_depth_order(sprite), sprite);
+		// Parallel collection across tile rows. The lists are stable here:
+		// ui_done_barr excludes state_copier until this coroutine (and every
+		// child it joins) has finished. Workers only read; each writes to
+		// its own output vector.
+		auto& workers = hce::service<hce::threadpool>::get().schedulers();
+		size_t n = workers.size();
+		if (n == 0 || from_y >= to_y) {
+			for (size_t y = from_y; y != to_y; ++y) {
+				for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
+					if (s_hidden(sprite)) continue;
+					sorted_sprites.emplace_back(sprite_depth_order(sprite), sprite);
+				}
+			}
+		} else {
+			size_t rows = to_y - from_y;
+			size_t rows_per = (rows + n - 1) / n;
+			std::vector<std::vector<std::pair<uint32_t, const sprite_t*>>> locals(n);
+			std::vector<hce::awt<void>> awts;
+			awts.reserve(n);
+
+			for (size_t i = 0; i < n; ++i) {
+				size_t y0 = from_y + i * rows_per;
+				size_t y1 = std::min(y0 + rows_per, to_y);
+				if (y0 >= y1) continue;
+				awts.push_back(workers[i]->schedule(
+					collect_sprite_rows(y0, y1, &locals[i])));
+			}
+
+			for (auto& awt : awts) {
+				co_await std::move(awt);
+			}
+
+			for (auto& local : locals) {
+				sorted_sprites.insert(sorted_sprites.end(), local.begin(), local.end());
 			}
 		}
 
