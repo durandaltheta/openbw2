@@ -1478,7 +1478,7 @@ struct ui_functions: ui_util_functions {
 
 	a_vector<std::pair<uint32_t, const sprite_t*>> sorted_sprites;
 
-	void draw_sprites(uint8_t* data, size_t data_pitch) {
+	hce::co<void> draw_sprites(uint8_t* data, size_t data_pitch) {
 
 		image_draw_queue.clear();
 
@@ -1492,10 +1492,50 @@ struct ui_functions: ui_util_functions {
 		size_t to_y = screen_tile.to.y;
 		if (to_y >= game_st.map_tile_height - 4) to_y = game_st.map_tile_height - 1;
 		else to_y += 4;
-		for (size_t y = from_y; y != to_y; ++y) {
-			for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
-				if (s_hidden(sprite)) continue;
-				sorted_sprites.emplace_back(sprite_depth_order(sprite), sprite);
+
+		// Parallel collection of visible sprites across tile rows
+		auto& workers = hce::service<hce::threadpool>::get().schedulers();
+		size_t n = workers.size();
+		if (n == 0 || from_y >= to_y) {
+			// fallback sequential
+			for (size_t y = from_y; y != to_y; ++y) {
+				for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
+					if (s_hidden(sprite)) continue;
+					sorted_sprites.emplace_back(sprite_depth_order(sprite), sprite);
+				}
+			}
+		} else {
+			size_t rows = to_y - from_y;
+			size_t rows_per = (rows + n - 1) / n;
+			std::vector<std::vector<std::pair<uint32_t, const sprite_t*>>> locals(n);
+			std::vector<hce::awt<void>> awts;
+			awts.reserve(n);
+
+			for (size_t i = 0; i < n; ++i) {
+				size_t y0 = from_y + i * rows_per;
+				size_t y1 = std::min(y0 + rows_per, to_y);
+				if (y0 >= y1) continue;
+
+				awts.push_back(workers[i]->schedule([this, y0, y1, &locals, i]() -> hce::co<void> {
+					auto& local = locals[i];
+					local.reserve(64);
+					for (size_t y = y0; y != y1; ++y) {
+						for (auto* sprite : ptr(st.sprites_on_tile_line.at(y))) {
+							if (s_hidden(sprite)) continue;
+							local.emplace_back(sprite_depth_order(sprite), sprite);
+						}
+					}
+					co_return;
+				}()));
+			}
+
+			for (auto& awt : awts) {
+				co_await std::move(awt);
+			}
+
+			// merge
+			for (auto& local : locals) {
+				sorted_sprites.insert(sorted_sprites.end(), local.begin(), local.end());
 			}
 		}
 
@@ -1535,6 +1575,7 @@ struct ui_functions: ui_util_functions {
 			current_selection_sprites_set.at(s->index) = nullptr;
 		}
 		current_selection_sprites.clear();
+		co_return;
 	}
 
 	void fill_rectangle(uint8_t* data, size_t data_pitch, rect area, uint8_t index) {
@@ -2378,7 +2419,7 @@ struct ui_functions: ui_util_functions {
 
 		uint8_t* data = (uint8_t*)indexed_surface->lock();
 		co_await hce::schedule(draw_tiles(data, indexed_surface->pitch));
-		draw_sprites(data, indexed_surface->pitch);
+		co_await hce::schedule(draw_sprites(data, indexed_surface->pitch));
 		if (fog_player >= 0) co_await hce::schedule(draw_fog(data, indexed_surface->pitch));
 
 		draw_callback(data, indexed_surface->pitch);
