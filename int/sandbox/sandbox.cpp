@@ -64,13 +64,7 @@ struct hce_context {
         if((uint8_t)d < domain_dedicated_schedulers.size()) {
             return *domain_dedicated_schedulers[(uint8_t)d];
         } else {
-            switch(d) {
-                case hce_context::domain_e::parallel:
-                    return select_scheduler_round_robin(
-                            thread_local_round_robin_index());
-                default:
-                    return hce::threadpool::lightest();
-            }
+            return hce::service<hce::threadpool>::get().algorithm();
         }
     }
 
