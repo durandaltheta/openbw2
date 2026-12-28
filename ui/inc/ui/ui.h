@@ -10,6 +10,9 @@
 #include "hce/core.hpp"
 #include "hce/threadpool.hpp"
 
+#include <cassert>
+#include <limits>
+
 namespace bwgame {
 
 struct vr4_entry {
@@ -1189,11 +1192,19 @@ struct ui_functions: ui_util_functions {
 	// the skipped rows 0..offset_y-1, so dst itself is left unchanged).
 	bool clip_to_band_for_draw_frame(size_t& offset_y, size_t& end_y,
 	                                 int screen_y, int clip_y0, int clip_y1) {
+		assert(clip_y0 <= clip_y1);
+		assert(end_y >= offset_y);
 		int sy0 = std::max((int)offset_y, clip_y0 - screen_y);
 		int sy1 = std::min((int)end_y, clip_y1 - screen_y);
 		if (sy0 >= sy1) return false;
+		// Edge-case invariants: result must be a non-empty sub-interval
+		assert(sy0 >= 0);
+		assert(sy1 > sy0);
+		assert(sy0 <= (int)end_y);
+		assert(sy1 >= (int)offset_y);
 		offset_y = (size_t)sy0;
 		end_y = (size_t)sy1;
+		assert(offset_y < end_y);
 		return true;
 	}
 
@@ -1204,12 +1215,19 @@ struct ui_functions: ui_util_functions {
 	bool clip_to_band_direct(int& offset_y, int& height, int screen_y,
 	                         int clip_y0, int clip_y1,
 	                         uint8_t*& dst, size_t data_pitch) {
+		assert(clip_y0 <= clip_y1);
+		assert(height >= 0);
+		assert(screen_y >= 0);
 		int rel0 = std::max(0, clip_y0 - screen_y);
 		int rel1 = std::min(height, clip_y1 - screen_y);
 		if (rel0 >= rel1) return false;
+		assert(rel0 >= 0);
+		assert(rel1 > rel0);
+		assert(rel1 <= height);
 		offset_y += rel0;
 		height = rel1 - rel0;
 		dst += rel0 * data_pitch;
+		assert(height > 0);
 		return true;
 	}
 
@@ -1692,22 +1710,72 @@ struct ui_functions: ui_util_functions {
 		co_return;
 	}
 
+	// Conservative screen-y range (inclusive min, exclusive max) covering all
+	// images of the sprite plus selection circle and health bars. Used to
+	// build a simple y-range index so band workers skip non-intersecting sprites.
+	// For fog-frozen sprites the snapshot images are used (they are what get drawn).
+	// Returns false if the sprite has no visible content.
+	bool sprite_screen_y_range(const sprite_t* sprite, int& ymin, int& ymax) const {
+		ymin = std::numeric_limits<int>::max();
+		ymax = std::numeric_limits<int>::min();
+		bool any = false;
+		auto consider = [&](int sy, int h) {
+			if (h <= 0) return;
+			ymin = std::min(ymin, sy);
+			ymax = std::max(ymax, sy + h);
+			any = true;
+		};
+
+		const bool frozen = fog_player >= 0 && fog_frozen_sprite[sprite->index];
+		if (frozen) {
+			const auto& snap = fog_snapshots.at(sprite->index);
+			if (snap.valid) {
+				for (const image_t& image : snap.images) {
+					xy map_pos = get_image_map_position(&image);
+					int sy = map_pos.y - screen_pos.y;
+					auto& frame = image.grp->frames.at(image.frame_index);
+					consider(sy, (int)frame.size.y);
+				}
+			}
+		} else {
+			for (auto* image : ptr(sprite->images)) {
+				if (i_flag(image, image_t::flag_hidden)) continue;
+				// is_new_image is non-const; new images are queued separately
+				// and do not affect the band pixel range, so we include them.
+				xy map_pos = get_image_map_position(image);
+				int sy = map_pos.y - screen_pos.y;
+				auto& frame = image->grp->frames.at(image->frame_index);
+				consider(sy, (int)frame.size.y);
+			}
+		}
+
+		// Selection circle and health bars sit near the sprite's feet / selection
+		// offset. Add a generous margin so we never under-estimate.
+		int base_sy = sprite->position.y - screen_pos.y;
+		consider(base_sy - 48, 96);
+
+		if (!any) return false;
+		return true;
+	}
+
 	// Draw sprite images, selection circles, and health bars that fall in the
 	// half-open screen band [band_y0, band_y1). Must be a real member (GCC PR 95111).
 	// New-image queue pushes are deferred to a serial post-pass.
-	hce::co<void> draw_sprites_band(uint8_t* data, size_t data_pitch, int band_y0, int band_y1) {
-		for (auto& v : sorted_sprites) {
-			const sprite_t* sprite = v.second;
+	// `indices` are indices into sorted_sprites that may intersect the band
+	// (from the y-range index). Empty means use the full list (serial fallback).
+	hce::co<void> draw_sprites_band(uint8_t* data, size_t data_pitch, int band_y0, int band_y1,
+	                                const std::vector<size_t>* indices = nullptr) {
+		auto process = [&](const sprite_t* sprite) {
 			if (fog_player >= 0) {
-				if (!sprite_position_explored(sprite) || fog_hidden_sprite[sprite->index]) continue;
+				if (!sprite_position_explored(sprite) || fog_hidden_sprite[sprite->index]) return;
 				if (fog_frozen_sprite[sprite->index]) {
 					auto& snap = fog_snapshots.at(sprite->index);
-					if (!snap.valid) continue;
+					if (!snap.valid) return;
 					// sprite pointer was set serially before workers launched
 					for (image_t& image : snap.images) {
 						draw_image(&image, data, data_pitch, st.players[sprite->owner].color, band_y0, band_y1);
 					}
-					continue;
+					return;
 				}
 			}
 			const unit_t* sel = current_selection_sprites_set.at(sprite->index);
@@ -1725,6 +1793,16 @@ struct ui_functions: ui_util_functions {
 			// depth order as the serial path. No shared mutable state beyond the framebuffer.
 			if (health_u && !u_invincible(health_u))
 				draw_health_bars(sprite, health_u, data, data_pitch, band_y0, band_y1);
+		};
+
+		if (indices) {
+			for (size_t si : *indices) {
+				process(sorted_sprites[si].second);
+			}
+		} else {
+			for (auto& v : sorted_sprites) {
+				process(v.second);
+			}
 		}
 		co_return;
 	}
@@ -1787,12 +1865,30 @@ struct ui_functions: ui_util_functions {
 			size_t band_h = (screen_height + n - 1) / n;
 			std::vector<hce::awt<void>> awts;
 			awts.reserve(n);
+
+			// Simple y-range index: for each sprite compute a conservative screen-y
+			// span, then bucket the indices into the bands they can intersect.
+			// Workers then iterate only the relevant subset instead of the full list.
+			std::vector<std::vector<size_t>> band_indices(n);
+			for (size_t si = 0; si < sorted_sprites.size(); ++si) {
+				int ymin, ymax;
+				if (!sprite_screen_y_range(sorted_sprites[si].second, ymin, ymax))
+					continue;
+				for (size_t i = 0; i < n; ++i) {
+					int y0 = (int)(i * band_h);
+					int y1 = (int)std::min(y0 + (int)band_h, (int)screen_height);
+					if (y0 >= y1) continue;
+					if (ymax > y0 && ymin < y1)
+						band_indices[i].push_back(si);
+				}
+			}
+
 			for (size_t i = 0; i < n; ++i) {
 				int y0 = (int)(i * band_h);
 				int y1 = (int)std::min(y0 + (int)band_h, (int)screen_height);
 				if (y0 >= y1) continue;
 				awts.push_back(workers[i]->schedule(
-					draw_sprites_band(data, data_pitch, y0, y1)));
+					draw_sprites_band(data, data_pitch, y0, y1, &band_indices[i])));
 			}
 			for (auto& awt : awts) co_await std::move(awt);
 
