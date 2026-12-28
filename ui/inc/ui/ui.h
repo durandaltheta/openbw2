@@ -1180,6 +1180,39 @@ struct ui_functions: ui_util_functions {
         co_return;
     }
 
+
+	// Restrict a source interval [offset_y, end_y) (exclusive end) to the
+	// intersection with the half-open screen band [clip_y0, clip_y1).
+	// screen_y is the screen row of the sprite's top (may be negative).
+	// Returns false if the intersection is empty. On success updates
+	// offset_y and end_y for use with draw_frame (which advances dst for
+	// the skipped rows 0..offset_y-1, so dst itself is left unchanged).
+	bool clip_to_band_for_draw_frame(size_t& offset_y, size_t& end_y,
+	                                 int screen_y, int clip_y0, int clip_y1) {
+		int sy0 = std::max((int)offset_y, clip_y0 - screen_y);
+		int sy1 = std::min((int)end_y, clip_y1 - screen_y);
+		if (sy0 >= sy1) return false;
+		offset_y = (size_t)sy0;
+		end_y = (size_t)sy1;
+		return true;
+	}
+
+	// Restrict a direct-write region of `height` rows whose first on-screen
+	// row is at screen_y (already clamped >= 0) to the band [clip_y0, clip_y1).
+	// Updates offset_y (source start within the bar), height (row count),
+	// and advances dst by the skipped rows. Returns false if empty.
+	bool clip_to_band_direct(int& offset_y, int& height, int screen_y,
+	                         int clip_y0, int clip_y1,
+	                         uint8_t*& dst, size_t data_pitch) {
+		int rel0 = std::max(0, clip_y0 - screen_y);
+		int rel1 = std::min(height, clip_y1 - screen_y);
+		if (rel0 >= rel1) return false;
+		offset_y += rel0;
+		height = rel1 - rel0;
+		dst += rel0 * data_pitch;
+		return true;
+	}
+
 	void draw_image(const image_t* image, uint8_t* data, size_t data_pitch, size_t color_index, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
 
 		if (is_new_image(image)) {
@@ -1216,15 +1249,9 @@ struct ui_functions: ui_util_functions {
 		height = std::min(height, screen_height - screen_y);
 
 		// Further restrict to the half-open screen band [clip_y0, clip_y1).
-		// draw_frame advances dst by pitch for each skipped source row, so we
-		// only adjust offset_y/height; dst stays at the sprite's top.
-		{
-			int sy0 = std::max((int)offset_y, clip_y0 - screen_y);
-			int sy1 = std::min((int)height, clip_y1 - screen_y);
-			if (sy0 >= sy1) return;
-			offset_y = (size_t)sy0;
-			height = (size_t)sy1;
-		}
+		// draw_frame advances dst for skipped source rows, so dst stays at the top.
+		if (!clip_to_band_for_draw_frame(offset_y, height, screen_y, clip_y0, clip_y1))
+			return;
 
 		auto draw_alpha = [&](size_t index, auto remap_f) {
 			auto& data = tileset_img.light_pcx.at(index).data;
@@ -1350,13 +1377,9 @@ struct ui_functions: ui_util_functions {
 		width = std::min(width, screen_width - screen_x);
 		height = std::min(height, screen_height - screen_y);
 
-		{
-			int sy0 = std::max((int)offset_y, clip_y0 - screen_y);
-			int sy1 = std::min((int)height, clip_y1 - screen_y);
-			if (sy0 >= sy1) return;
-			offset_y = (size_t)sy0;
-			height = (size_t)sy1;
-		}
+		// Restrict to the half-open screen band [clip_y0, clip_y1).
+		if (!clip_to_band_for_draw_frame(offset_y, height, screen_y, clip_y0, clip_y1))
+			return;
 
 		// Colour the ring by the unit's owner, not the sprite's: an abandoned addon keeps its
 		// old body colour (sprite owner) but belongs to neutral, whose ring is yellow.
@@ -1468,15 +1491,9 @@ struct ui_functions: ui_util_functions {
 		height = std::min(height, (int)screen_height - screen_y);
 
 		// Further restrict to the half-open screen band [clip_y0, clip_y1).
-		// Absolute screen rows currently covered are [screen_y, screen_y + height).
-		{
-			int rel0 = std::max(0, clip_y0 - screen_y);
-			int rel1 = std::min(height, clip_y1 - screen_y);
-			if (rel0 >= rel1) return;
-			offset_y += rel0;
-			height = rel1 - rel0;
-			dst += rel0 * data_pitch;
-		}
+		// screen_y is already the first on-screen row; dst points there.
+		if (!clip_to_band_direct(offset_y, height, screen_y, clip_y0, clip_y1, dst, data_pitch))
+			return;
 
 		if (dw > width) dw = width;
 		if (shield_dw > width) shield_dw = width;
@@ -1675,9 +1692,9 @@ struct ui_functions: ui_util_functions {
 		co_return;
 	}
 
-	// Draw only the image pixels of sprites that fall in the half-open screen
-	// band [band_y0, band_y1). Must be a real member (GCC PR 95111).
-	// Does not touch selection circles, health bars, or the new-image queue.
+	// Draw sprite images, selection circles, and health bars that fall in the
+	// half-open screen band [band_y0, band_y1). Must be a real member (GCC PR 95111).
+	// New-image queue pushes are deferred to a serial post-pass.
 	hce::co<void> draw_sprites_band(uint8_t* data, size_t data_pitch, int band_y0, int band_y1) {
 		for (auto& v : sorted_sprites) {
 			const sprite_t* sprite = v.second;
@@ -1734,14 +1751,13 @@ struct ui_functions: ui_util_functions {
 					else if (u->owner != fog_player && unit_persists_in_fog(u)) snapshot_fog_sprite(u->sprite);
 				}
 
-		// Draw sprite images in parallel across disjoint horizontal bands.
-		// Each worker iterates the full depth-sorted list but only writes pixels
-		// inside its band (via draw_image's clip). Bands do not overlap, so there
-		// are no write races, and within a band sprites are drawn in global depth
-		// order, so overlapping sprites composite correctly.
-		// Selection circles are drawn in-band (clipped) so they stay under the
-		// unit, matching the serial order. Health bars and new-image queue
-		// pushes stay serial (few, and the queue is shared).
+		// Draw sprite images, selection circles, and health bars in parallel
+		// across disjoint horizontal bands. Each worker iterates the full
+		// depth-sorted list but only writes pixels inside its band (via the
+		// clip arguments). Bands do not overlap, so there are no write races,
+		// and within a band sprites are drawn in global depth order, so
+		// overlapping sprites composite correctly. New-image queue pushes stay
+		// serial (shared queue).
 		auto& workers = hce::service<hce::threadpool>::get().schedulers();
 		size_t n = workers.size();
 		const bool parallel = n > 1 && sorted_sprites.size() >= 16 && screen_height >= n;
