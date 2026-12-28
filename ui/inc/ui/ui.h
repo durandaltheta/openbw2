@@ -1283,8 +1283,12 @@ struct ui_functions: ui_util_functions {
 		} else if (image->modifier == 9) {
 			draw_alpha(image->image_type->color_shift - 1, no_remap());
 		} else if (image->modifier == 12) {
-			// Local buffer: the member temporary_warp_texture_buffer is not safe under parallel band drawing.
-			a_vector<uint8_t> warp_buf(frame.size.x * frame.size.y);
+			// Per-worker (thread_local) scratch buffer: safe under parallel band drawing
+			// and avoids repeated allocation in the hot path. Each threadpool scheduler
+			// runs on its own thread, so this is effectively one buffer per worker.
+			thread_local a_vector<uint8_t> warp_buf;
+			size_t needed = (size_t)frame.size.x * (size_t)frame.size.y;
+			if (warp_buf.size() < needed) warp_buf.resize(needed);
 			auto& texture_frame = global_st.image_grp[(size_t)ImageTypes::IMAGEID_Warp_Texture]->frames.at(image->modifier_data1);
 			draw_frame(texture_frame, false, warp_buf.data(), frame.size.x, 0, 0, frame.size.x, frame.size.y);
 			draw_frame_textured(frame, warp_buf.data(), i_flag(image, image_t::flag_horizontally_flipped), dst, data_pitch, offset_x, offset_y, width, height);
@@ -1369,7 +1373,7 @@ struct ui_functions: ui_util_functions {
 
 	}
 
-	void draw_health_bars(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch) {
+	void draw_health_bars(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
 
 		auto* selection_circle_image_type = get_image_type((ImageTypes)((int)ImageTypes::IMAGEID_Selection_Circle_22pixels + sprite->sprite_type->selection_circle));
 
@@ -1462,6 +1466,17 @@ struct ui_functions: ui_util_functions {
 
 		width = std::min(width, (int)screen_width - screen_x);
 		height = std::min(height, (int)screen_height - screen_y);
+
+		// Further restrict to the half-open screen band [clip_y0, clip_y1).
+		// Absolute screen rows currently covered are [screen_y, screen_y + height).
+		{
+			int rel0 = std::max(0, clip_y0 - screen_y);
+			int rel1 = std::min(height, clip_y1 - screen_y);
+			if (rel0 >= rel1) return;
+			offset_y += rel0;
+			height = rel1 - rel0;
+			dst += rel0 * data_pitch;
+		}
 
 		if (dw > width) dw = width;
 		if (shield_dw > width) shield_dw = width;
@@ -1679,6 +1694,7 @@ struct ui_functions: ui_util_functions {
 				}
 			}
 			const unit_t* sel = current_selection_sprites_set.at(sprite->index);
+			const unit_t* health_u = sel;
 			for (auto* image : ptr(reverse(sprite->images))) {
 				if (i_flag(image, image_t::flag_hidden)) continue;
 				if (sel && image->modifier != 10) {
@@ -1688,6 +1704,10 @@ struct ui_functions: ui_util_functions {
 				if (is_new_image(image)) continue; // queued serially later
 				draw_image(image, data, data_pitch, st.players[sprite->owner].color, band_y0, band_y1);
 			}
+			// Health bars drawn in-band (clipped) so they participate in the same
+			// depth order as the serial path. No shared mutable state beyond the framebuffer.
+			if (health_u && !u_invincible(health_u))
+				draw_health_bars(sprite, health_u, data, data_pitch, band_y0, band_y1);
 		}
 		co_return;
 	}
@@ -1760,8 +1780,9 @@ struct ui_functions: ui_util_functions {
 			}
 			for (auto& awt : awts) co_await std::move(awt);
 
-			// Serial: new-image queue pushes + health bars (selection circles were drawn clipped in-band).
-			// Few items; must not race on the shared image_draw_queue.
+			// Serial: new-image queue pushes only (selection circles and health bars
+			// were drawn clipped in-band so they keep correct depth ordering).
+			// Must not race on the shared image_draw_queue.
 			for (auto& v : sorted_sprites) {
 				if (fog_player >= 0) {
 					if (!sprite_position_explored(v.second) || fog_hidden_sprite[v.second->index]) continue;
@@ -1774,9 +1795,6 @@ struct ui_functions: ui_util_functions {
 					if (i_flag(image, image_t::flag_hidden)) continue;
 					if (is_new_image(image)) image_draw_queue.push_back(image);
 				}
-				const unit_t* sel = current_selection_sprites_set.at(sprite->index);
-				if (sel && !u_invincible(sel))
-					draw_health_bars(sprite, sel, data, data_pitch);
 			}
 		}
 
