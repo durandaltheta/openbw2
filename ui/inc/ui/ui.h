@@ -1589,10 +1589,9 @@ struct ui_functions: ui_util_functions {
 		co_return;
 	}
 
-	hce::co<void> draw_sprites(uint8_t* data, size_t data_pitch) {
-
-		image_draw_queue.clear();
-
+	// Collect visible sprites into sorted_sprites (read-only on game state).
+	// Can be overlapped with draw_tiles. Does not touch the framebuffer.
+	hce::co<void> collect_sprites() {
 		sorted_sprites.clear();
 
 		auto screen_tile = screen_tile_bounds();
@@ -1640,6 +1639,13 @@ struct ui_functions: ui_util_functions {
 				sorted_sprites.insert(sorted_sprites.end(), local.begin(), local.end());
 			}
 		}
+		co_return;
+	}
+
+	// Sort and draw previously collected sprites. Requires collect_sprites()
+	// to have completed. Writes to the framebuffer.
+	hce::co<void> draw_collected_sprites(uint8_t* data, size_t data_pitch) {
+		image_draw_queue.clear();
 
 		std::sort(sorted_sprites.begin(), sorted_sprites.end());
 
@@ -1678,6 +1684,14 @@ struct ui_functions: ui_util_functions {
 		}
 		current_selection_sprites.clear();
 		co_return;
+	}
+
+	// Convenience: collect then draw. Prefer the split form when overlapping
+	// with other independent work.
+	hce::co<void> draw_sprites(uint8_t* data, size_t data_pitch) {
+		// hce::co is not directly awaitable; schedule to get an awt.
+		co_await hce::schedule(collect_sprites());
+		co_await hce::schedule(draw_collected_sprites(data, data_pitch));
 	}
 
 	void fill_rectangle(uint8_t* data, size_t data_pitch, rect area, uint8_t index) {
@@ -2571,9 +2585,25 @@ struct ui_functions: ui_util_functions {
 		if (screen_pos.x < 0) screen_pos.x = 0;
 
 		uint8_t* data = (uint8_t*)indexed_surface->lock();
-		co_await hce::schedule(draw_tiles(data, indexed_surface->pitch));
-		co_await hce::schedule(draw_sprites(data, indexed_surface->pitch));
-		if (fog_player >= 0) co_await hce::schedule(draw_fog(data, indexed_surface->pitch));
+
+		// Overlap independent work. Tile drawing and sprite collection both
+		// only read post-barrier state. Schedule onto the threadpool so they
+		// can run in parallel on different workers (hce::schedule stays on the
+		// current worker).
+		auto tiles_awt = hce::threadpool::schedule(
+			draw_tiles(data, indexed_surface->pitch));
+		auto collect_awt = hce::threadpool::schedule(collect_sprites());
+
+		co_await std::move(tiles_awt);
+		co_await std::move(collect_awt);
+
+		// Sort + draw the collected sprites (writes the framebuffer).
+		co_await hce::threadpool::schedule(
+			draw_collected_sprites(data, indexed_surface->pitch));
+
+		if (fog_player >= 0)
+			co_await hce::threadpool::schedule(
+				draw_fog(data, indexed_surface->pitch));
 
 		draw_callback(data, indexed_surface->pitch);
 
