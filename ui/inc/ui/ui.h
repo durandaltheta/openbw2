@@ -1180,8 +1180,6 @@ struct ui_functions: ui_util_functions {
         co_return;
     }
 
-	a_vector<uint8_t> temporary_warp_texture_buffer;
-
 	void draw_image(const image_t* image, uint8_t* data, size_t data_pitch, size_t color_index, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
 
 		if (is_new_image(image)) {
@@ -1285,10 +1283,11 @@ struct ui_functions: ui_util_functions {
 		} else if (image->modifier == 9) {
 			draw_alpha(image->image_type->color_shift - 1, no_remap());
 		} else if (image->modifier == 12) {
-			if (temporary_warp_texture_buffer.size() < frame.size.x * frame.size.y) temporary_warp_texture_buffer.resize(frame.size.x * frame.size.y);
+			// Local buffer: the member temporary_warp_texture_buffer is not safe under parallel band drawing.
+			a_vector<uint8_t> warp_buf(frame.size.x * frame.size.y);
 			auto& texture_frame = global_st.image_grp[(size_t)ImageTypes::IMAGEID_Warp_Texture]->frames.at(image->modifier_data1);
-			draw_frame(texture_frame, false, temporary_warp_texture_buffer.data(), frame.size.x, 0, 0, frame.size.x, frame.size.y);
-			draw_frame_textured(frame, temporary_warp_texture_buffer.data(), i_flag(image, image_t::flag_horizontally_flipped), dst, data_pitch, offset_x, offset_y, width, height);
+			draw_frame(texture_frame, false, warp_buf.data(), frame.size.x, 0, 0, frame.size.x, frame.size.y);
+			draw_frame_textured(frame, warp_buf.data(), i_flag(image, image_t::flag_horizontally_flipped), dst, data_pitch, offset_x, offset_y, width, height);
 		} else if (image->modifier == 17) {
 			auto& data = tileset_img.light_pcx.at(0).data;
 			uint8_t* ptr = &data.at(256u * (image->modifier_data1 - 1));
@@ -1761,8 +1760,8 @@ struct ui_functions: ui_util_functions {
 			}
 			for (auto& awt : awts) co_await std::move(awt);
 
-			// Serial: new images (queue) + selection circles + health bars.
-			// These are few and must not race on shared structures.
+			// Serial: new-image queue pushes + health bars (selection circles were drawn clipped in-band).
+			// Few items; must not race on the shared image_draw_queue.
 			for (auto& v : sorted_sprites) {
 				if (fog_player >= 0) {
 					if (!sprite_position_explored(v.second) || fog_hidden_sprite[v.second->index]) continue;
