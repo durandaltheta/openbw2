@@ -1231,7 +1231,7 @@ struct ui_functions: ui_util_functions {
 		return true;
 	}
 
-	void draw_image(const image_t* image, uint8_t* data, size_t data_pitch, size_t color_index, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
+	void draw_image(const image_t* image, uint8_t* data, size_t data_pitch, size_t color_index, int clip_y0 = 0, int clip_y1 = std::numeric_limits<int>::max()) {
 
 		if (is_new_image(image)) {
 			image_draw_queue.push_back(image);
@@ -1360,7 +1360,7 @@ struct ui_functions: ui_util_functions {
 	};
 	a_vector<fog_snapshot_t> fog_snapshots = a_vector<fog_snapshot_t>(2500);
 
-	void draw_selection_circle(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
+	void draw_selection_circle(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch, int clip_y0 = 0, int clip_y1 = std::numeric_limits<int>::max()) {
 		auto* image_type = get_image_type((ImageTypes)((int)ImageTypes::IMAGEID_Selection_Circle_22pixels + sprite->sprite_type->selection_circle));
 
 		xy map_pos = sprite->position + xy(0, sprite->sprite_type->selection_circle_vpos);
@@ -1414,7 +1414,7 @@ struct ui_functions: ui_util_functions {
 
 	}
 
-	void draw_health_bars(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
+	void draw_health_bars(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch, int clip_y0 = 0, int clip_y1 = std::numeric_limits<int>::max()) {
 
 		auto* selection_circle_image_type = get_image_type((ImageTypes)((int)ImageTypes::IMAGEID_Selection_Circle_22pixels + sprite->sprite_type->selection_circle));
 
