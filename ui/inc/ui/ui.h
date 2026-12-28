@@ -2598,11 +2598,11 @@ struct ui_functions: ui_util_functions {
 		co_await std::move(collect_awt);
 
 		// Sort + draw the collected sprites (writes the framebuffer).
-		co_await hce::threadpool::schedule(
+		co_await hce::schedule(
 			draw_collected_sprites(data, indexed_surface->pitch));
 
 		if (fog_player >= 0)
-			co_await hce::threadpool::schedule(
+			co_await hce::schedule(
 				draw_fog(data, indexed_surface->pitch));
 
 		draw_callback(data, indexed_surface->pitch);
