@@ -1182,7 +1182,7 @@ struct ui_functions: ui_util_functions {
 
 	a_vector<uint8_t> temporary_warp_texture_buffer;
 
-	void draw_image(const image_t* image, uint8_t* data, size_t data_pitch, size_t color_index) {
+	void draw_image(const image_t* image, uint8_t* data, size_t data_pitch, size_t color_index, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
 
 		if (is_new_image(image)) {
 			image_draw_queue.push_back(image);
@@ -1216,6 +1216,17 @@ struct ui_functions: ui_util_functions {
 
 		width = std::min(width, screen_width - screen_x);
 		height = std::min(height, screen_height - screen_y);
+
+		// Further restrict to the half-open screen band [clip_y0, clip_y1).
+		// draw_frame advances dst by pitch for each skipped source row, so we
+		// only adjust offset_y/height; dst stays at the sprite's top.
+		{
+			int sy0 = std::max((int)offset_y, clip_y0 - screen_y);
+			int sy1 = std::min((int)height, clip_y1 - screen_y);
+			if (sy0 >= sy1) return;
+			offset_y = (size_t)sy0;
+			height = (size_t)sy1;
+		}
 
 		auto draw_alpha = [&](size_t index, auto remap_f) {
 			auto& data = tileset_img.light_pcx.at(index).data;
@@ -1301,7 +1312,7 @@ struct ui_functions: ui_util_functions {
 	};
 	a_vector<fog_snapshot_t> fog_snapshots = a_vector<fog_snapshot_t>(2500);
 
-	void draw_selection_circle(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch) {
+	void draw_selection_circle(const sprite_t* sprite, const unit_t* u, uint8_t* data, size_t data_pitch, int clip_y0 = 0, int clip_y1 = 0x7fffffff) {
 		auto* image_type = get_image_type((ImageTypes)((int)ImageTypes::IMAGEID_Selection_Circle_22pixels + sprite->sprite_type->selection_circle));
 
 		xy map_pos = sprite->position + xy(0, sprite->sprite_type->selection_circle_vpos);
@@ -1335,6 +1346,14 @@ struct ui_functions: ui_util_functions {
 
 		width = std::min(width, screen_width - screen_x);
 		height = std::min(height, screen_height - screen_y);
+
+		{
+			int sy0 = std::max((int)offset_y, clip_y0 - screen_y);
+			int sy1 = std::min((int)height, clip_y1 - screen_y);
+			if (sy0 >= sy1) return;
+			offset_y = (size_t)sy0;
+			height = (size_t)sy1;
+		}
 
 		// Colour the ring by the unit's owner, not the sprite's: an abandoned addon keeps its
 		// old body colour (sprite owner) but belongs to neutral, whose ring is yellow.
@@ -1642,6 +1661,38 @@ struct ui_functions: ui_util_functions {
 		co_return;
 	}
 
+	// Draw only the image pixels of sprites that fall in the half-open screen
+	// band [band_y0, band_y1). Must be a real member (GCC PR 95111).
+	// Does not touch selection circles, health bars, or the new-image queue.
+	hce::co<void> draw_sprites_band(uint8_t* data, size_t data_pitch, int band_y0, int band_y1) {
+		for (auto& v : sorted_sprites) {
+			const sprite_t* sprite = v.second;
+			if (fog_player >= 0) {
+				if (!sprite_position_explored(sprite) || fog_hidden_sprite[sprite->index]) continue;
+				if (fog_frozen_sprite[sprite->index]) {
+					auto& snap = fog_snapshots.at(sprite->index);
+					if (!snap.valid) continue;
+					// sprite pointer was set serially before workers launched
+					for (image_t& image : snap.images) {
+						draw_image(&image, data, data_pitch, st.players[sprite->owner].color, band_y0, band_y1);
+					}
+					continue;
+				}
+			}
+			const unit_t* sel = current_selection_sprites_set.at(sprite->index);
+			for (auto* image : ptr(reverse(sprite->images))) {
+				if (i_flag(image, image_t::flag_hidden)) continue;
+				if (sel && image->modifier != 10) {
+					draw_selection_circle(sprite, sel, data, data_pitch, band_y0, band_y1);
+					sel = nullptr;
+				}
+				if (is_new_image(image)) continue; // queued serially later
+				draw_image(image, data, data_pitch, st.players[sprite->owner].color, band_y0, band_y1);
+			}
+		}
+		co_return;
+	}
+
 	// Sort and draw previously collected sprites. Requires collect_sprites()
 	// to have completed. Writes to the framebuffer.
 	hce::co<void> draw_collected_sprites(uint8_t* data, size_t data_pitch) {
@@ -1664,12 +1715,70 @@ struct ui_functions: ui_util_functions {
 					else if (u->owner != fog_player && unit_persists_in_fog(u)) snapshot_fog_sprite(u->sprite);
 				}
 
-		for (auto& v : sorted_sprites) {
-			if (fog_player >= 0) {
-				if (!sprite_position_explored(v.second) || fog_hidden_sprite[v.second->index]) continue;
-				if (fog_frozen_sprite[v.second->index]) { draw_fog_snapshot(v.second, data, data_pitch); continue; }
+		// Draw sprite images in parallel across disjoint horizontal bands.
+		// Each worker iterates the full depth-sorted list but only writes pixels
+		// inside its band (via draw_image's clip). Bands do not overlap, so there
+		// are no write races, and within a band sprites are drawn in global depth
+		// order, so overlapping sprites composite correctly.
+		// Selection circles are drawn in-band (clipped) so they stay under the
+		// unit, matching the serial order. Health bars and new-image queue
+		// pushes stay serial (few, and the queue is shared).
+		auto& workers = hce::service<hce::threadpool>::get().schedulers();
+		size_t n = workers.size();
+		const bool parallel = n > 1 && sorted_sprites.size() >= 16 && screen_height >= n;
+
+		// Bind fog snapshot images to their live sprite once, serially, so band
+		// workers only read. Concurrent writes to image.sprite would be a race.
+		if (parallel && fog_player >= 0) {
+			for (auto& v : sorted_sprites) {
+				const sprite_t* sprite = v.second;
+				if (!fog_frozen_sprite[sprite->index]) continue;
+				auto& snap = fog_snapshots.at(sprite->index);
+				if (!snap.valid) continue;
+				for (image_t& image : snap.images)
+					image.sprite = const_cast<sprite_t*>(sprite);
 			}
-			draw_sprite(v.second, data, data_pitch);
+		}
+
+		if (!parallel) {
+			for (auto& v : sorted_sprites) {
+				if (fog_player >= 0) {
+					if (!sprite_position_explored(v.second) || fog_hidden_sprite[v.second->index]) continue;
+					if (fog_frozen_sprite[v.second->index]) { draw_fog_snapshot(v.second, data, data_pitch); continue; }
+				}
+				draw_sprite(v.second, data, data_pitch);
+			}
+		} else {
+			size_t band_h = (screen_height + n - 1) / n;
+			std::vector<hce::awt<void>> awts;
+			awts.reserve(n);
+			for (size_t i = 0; i < n; ++i) {
+				int y0 = (int)(i * band_h);
+				int y1 = (int)std::min(y0 + (int)band_h, (int)screen_height);
+				if (y0 >= y1) continue;
+				awts.push_back(workers[i]->schedule(
+					draw_sprites_band(data, data_pitch, y0, y1)));
+			}
+			for (auto& awt : awts) co_await std::move(awt);
+
+			// Serial: new images (queue) + selection circles + health bars.
+			// These are few and must not race on shared structures.
+			for (auto& v : sorted_sprites) {
+				if (fog_player >= 0) {
+					if (!sprite_position_explored(v.second) || fog_hidden_sprite[v.second->index]) continue;
+					// fog snapshots were drawn (clipped) by the bands; skip here
+					if (fog_frozen_sprite[v.second->index]) continue;
+				}
+				const sprite_t* sprite = v.second;
+				// Queue any new-images (no-op unless use_new_images).
+				for (auto* image : ptr(reverse(sprite->images))) {
+					if (i_flag(image, image_t::flag_hidden)) continue;
+					if (is_new_image(image)) image_draw_queue.push_back(image);
+				}
+				const unit_t* sel = current_selection_sprites_set.at(sprite->index);
+				if (sel && !u_invincible(sel))
+					draw_health_bars(sprite, sel, data, data_pitch);
+			}
 		}
 
 		if (fog_player >= 0)
