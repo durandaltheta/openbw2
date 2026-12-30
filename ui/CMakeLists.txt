@@ -1,5 +1,5 @@
-add_definitions(-DOPENBW_NO_SDL_IMAGE)
-add_definitions(-DOPENBW_NO_SDL_MIXER)
+#add_definitions(-DOPENBW_NO_SDL_IMAGE)
+#add_definitions(-DOPENBW_NO_SDL_MIXER)
 add_definitions(-DOPENBW_ENABLE_UI)
 
 add_library(openbw-ui ${CMAKE_CURRENT_LIST_DIR}/sdl2.cpp)
